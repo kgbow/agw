@@ -104,7 +104,7 @@ func TestOpenCodeAdapterMultiProtocol(t *testing.T) {
 	o := OpenCode{}
 
 	cat := catalog.Default("")
-	claude := gateway.BuildModel("claude-sonnet-4-5", "anthropic", nil, cat)
+	claude := gateway.BuildModel("claude-opus-4-6", "anthropic", nil, cat)
 	gpt5 := gateway.BuildModel("gpt-5.3-codex", "openai", nil, cat)
 	ds := gateway.BuildModel("deepseek-chat", "deepseek", nil, cat)
 
@@ -125,17 +125,26 @@ func TestOpenCodeAdapterMultiProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gjson.GetBytes(raw, "model").String() != "newapi/claude-sonnet-4-5" {
+	if gjson.GetBytes(raw, "model").String() != "newapi/claude-opus-4-6" {
 		t.Errorf("model = %q", gjson.GetBytes(raw, "model").String())
 	}
 	if gjson.GetBytes(raw, "provider.newapi.options.baseURL").String() != "https://api.example.com/v1" {
 		t.Errorf("baseURL = %q", gjson.GetBytes(raw, "provider.newapi.options.baseURL").String())
 	}
-	if got := gjson.GetBytes(raw, `provider.newapi.models.claude-sonnet-4-5.provider.npm`).String(); got != "@ai-sdk/anthropic" {
+	if got := gjson.GetBytes(raw, `provider.newapi.models.claude-opus-4-6.provider.npm`).String(); got != "@ai-sdk/anthropic" {
 		t.Errorf("claude npm = %q, want @ai-sdk/anthropic", got)
+	}
+	if got := gjson.GetBytes(raw, `provider.newapi.models.claude-opus-4-6.variants.high.thinking.type`).String(); got != "adaptive" {
+		t.Errorf("claude variant high thinking.type = %q, want adaptive", got)
+	}
+	if got := gjson.GetBytes(raw, `provider.newapi.models.claude-opus-4-6.variants.high.output_config.effort`).String(); got != "high" {
+		t.Errorf("claude variant high output_config.effort = %q, want high", got)
 	}
 	if got := gjson.GetBytes(raw, `provider.newapi.models.gpt-5\.3-codex.provider.npm`).String(); got != "@ai-sdk/openai" {
 		t.Errorf("gpt-5 npm = %q, want @ai-sdk/openai", got)
+	}
+	if got := gjson.GetBytes(raw, `provider.newapi.models.gpt-5\.3-codex.variants.high.reasoningEffort`).String(); got != "high" {
+		t.Errorf("gpt-5 variant high reasoningEffort = %q, want high", got)
 	}
 	if gjson.GetBytes(raw, `provider.newapi.models.deepseek-chat.provider.npm`).Exists() {
 		t.Errorf("deepseek should inherit provider default @ai-sdk/openai-compatible")
@@ -156,7 +165,7 @@ func TestPiAdapterAnthropicRootURLAndEnabledModels(t *testing.T) {
 	}
 
 	cat := catalog.Default("")
-	claude := gateway.BuildModel("claude-sonnet-4-5", "anthropic", nil, cat)
+	claude := gateway.BuildModel("claude-opus-4-6", "anthropic", nil, cat)
 	ds := gateway.BuildModel("deepseek-chat", "deepseek", nil, cat)
 
 	p := Pi{}
@@ -185,6 +194,21 @@ func TestPiAdapterAnthropicRootURLAndEnabledModels(t *testing.T) {
 	if got := gjson.GetBytes(modelsRaw, "providers.newapi.models.0.baseUrl").String(); got != "https://api.example.com" {
 		t.Errorf("claude baseUrl = %q, want root URL without /v1", got)
 	}
+	if !gjson.GetBytes(modelsRaw, "providers.newapi.models.0.compat.forceAdaptiveThinking").Bool() {
+		t.Errorf("expected claude-opus-4-6 compat.forceAdaptiveThinking=true")
+	}
+	if got := gjson.GetBytes(modelsRaw, "providers.newapi.models.0.thinkingLevelMap.high").String(); got != "high" {
+		t.Errorf("claude thinkingLevelMap.high = %q", got)
+	}
+	// Claude on Anthropic Messages keeps "off" omitted so Pi can offer off (thinking disabled).
+	if gjson.GetBytes(modelsRaw, "providers.newapi.models.0.thinkingLevelMap.off").Exists() {
+		t.Errorf("claude thinkingLevelMap.off should be omitted, got %s", gjson.GetBytes(modelsRaw, "providers.newapi.models.0.thinkingLevelMap.off").Raw)
+	}
+	// Unsupported minimal level should be explicitly null so Pi hides it.
+	minVal := gjson.GetBytes(modelsRaw, "providers.newapi.models.0.thinkingLevelMap.minimal")
+	if !minVal.Exists() || minVal.Type != gjson.Null {
+		t.Errorf("claude thinkingLevelMap.minimal = %v (%s), want null", minVal.Raw, minVal.Type)
+	}
 	if got := gjson.GetBytes(modelsRaw, "providers.newapi.models.0.contextWindow").Int(); got != int64(claude.ContextWindow) || got == 0 {
 		t.Errorf("claude contextWindow = %d, want %d", got, claude.ContextWindow)
 	}
@@ -202,11 +226,11 @@ func TestPiAdapterAnthropicRootURLAndEnabledModels(t *testing.T) {
 	if got := gjson.GetBytes(settingsRaw, "defaultProvider").String(); got != "newapi" {
 		t.Errorf("defaultProvider = %q", got)
 	}
-	if got := gjson.GetBytes(settingsRaw, "defaultModel").String(); got != "claude-sonnet-4-5" {
+	if got := gjson.GetBytes(settingsRaw, "defaultModel").String(); got != "claude-opus-4-6" {
 		t.Errorf("defaultModel = %q", got)
 	}
 	enabled := gjson.GetBytes(settingsRaw, "enabledModels").Array()
-	if len(enabled) != 2 || enabled[1].String() != "newapi/claude-sonnet-4-5" {
+	if len(enabled) != 2 || enabled[1].String() != "newapi/claude-opus-4-6" {
 		t.Errorf("enabledModels not updated cleanly: %s", gjson.GetBytes(settingsRaw, "enabledModels").Raw)
 	}
 }

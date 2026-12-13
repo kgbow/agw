@@ -10,12 +10,15 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/kgbow/agw/internal/catalog"
 	"github.com/kgbow/agw/internal/configedit"
 	"github.com/kgbow/agw/internal/gateway"
 )
 
 // Pi adapts Pi coding agent (~/.pi/agent/models.json and settings.json).
 type Pi struct{}
+
+var piLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 func (Pi) ID() string                      { return "pi" }
 func (Pi) Name() string                    { return "Pi" }
@@ -76,6 +79,44 @@ func (p Pi) Preview(home string, spec ApplySpec) []string {
 	}
 }
 
+func matchModelEffort(efforts []string, level string) string {
+	if slices.Contains(efforts, level) {
+		return level
+	}
+	for _, e := range efforts {
+		if catalog.EffortLevel(e) == level {
+			return e
+		}
+	}
+	return ""
+}
+
+// piThinkingLevelMap maps Pi's 7 thinking levels to the model's supported
+// effort values, setting unsupported levels to null so Pi hides them.
+// For Claude on Anthropic Messages, "off" is omitted rather than null so Pi
+// can still send thinking.type="disabled".
+func piThinkingLevelMap(efforts []string, allowClaudeOff bool) map[string]any {
+	if len(efforts) == 0 {
+		return nil
+	}
+	levels := make(map[string]any, len(piLevels))
+	for _, l := range piLevels {
+		want := l
+		if l == "off" {
+			want = "none"
+		}
+		if matched := matchModelEffort(efforts, want); matched != "" {
+			levels[l] = matched
+		} else {
+			levels[l] = nil
+		}
+	}
+	if levels["off"] == nil && allowClaudeOff {
+		delete(levels, "off")
+	}
+	return levels
+}
+
 func (p Pi) Apply(home string, spec ApplySpec) error {
 	d := p.dir(home)
 	modelsPath := filepath.Join(d, "models.json")
@@ -134,13 +175,19 @@ func (p Pi) Apply(home string, spec ApplySpec) error {
 				"cacheWrite": m.Cost.CacheWrite,
 			}
 		}
+		if levels := piThinkingLevelMap(m.Efforts, api == gateway.ProtoAnthropic && gateway.IsClaude(m.ID)); levels != nil {
+			item["thinkingLevelMap"] = levels
+		}
 
-		// Override per-model API/baseUrl when it differs from provider defaults.
+		// Override per-model API/baseUrl/compat when needed.
 		if api == gateway.ProtoAnthropic {
 			if providerAPI != gateway.ProtoAnthropic {
 				item["api"] = string(gateway.ProtoAnthropic)
 			}
 			item["baseUrl"] = base
+			if gateway.AsksAdaptively(m.ID) {
+				item["compat"] = map[string]any{"forceAdaptiveThinking": true}
+			}
 		} else if api != providerAPI {
 			item["api"] = string(api)
 			if providerAPI == gateway.ProtoAnthropic {

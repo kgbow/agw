@@ -196,8 +196,12 @@ func cmdModels(ctx context.Context, home string, args []string) error {
 		if m.MaxOutput > 0 {
 			outStr = fmt.Sprintf("%d", m.MaxOutput)
 		}
-		fmt.Printf("%-42s  %-18s  ctx=%-8s  out=%-7s  think=%-5v  vision=%v\n",
-			m.ID, m.Protocol, ctxStr, outStr, m.Reasoning, m.Vision)
+		effortStr := "-"
+		if len(m.Efforts) > 0 {
+			effortStr = strings.Join(catalog.ByStrength(m.Efforts), ",")
+		}
+		fmt.Printf("%-42s  %-18s  ctx=%-8s  out=%-7s  vision=%-5v  efforts=%s\n",
+			m.ID, m.Protocol, ctxStr, outStr, m.Vision, effortStr)
 		count++
 	}
 	fmt.Fprintf(os.Stderr, "\nTotal: %d models from %s (catalog: %s)\n", count, prof.BaseURL, cat.Source)

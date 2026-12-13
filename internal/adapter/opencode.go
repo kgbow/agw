@@ -1,18 +1,51 @@
 package adapter
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 
+	"github.com/kgbow/agw/internal/catalog"
 	"github.com/kgbow/agw/internal/configedit"
 	"github.com/kgbow/agw/internal/gateway"
 )
 
 // OpenCode adapts OpenCode CLI (~/.config/opencode/opencode.json or .jsonc).
 type OpenCode struct{}
+
+type jsonPair struct {
+	k string
+	v any
+}
+
+type orderedJSON []jsonPair
+
+func (o orderedJSON) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, p := range o {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kb, err := json.Marshal(p.k)
+		if err != nil {
+			return nil, err
+		}
+		vb, err := json.Marshal(p.v)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(kb)
+		buf.WriteByte(':')
+		buf.Write(vb)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
 
 func (OpenCode) ID() string                      { return "opencode" }
 func (OpenCode) Name() string                    { return "OpenCode" }
@@ -80,14 +113,75 @@ func openCodeInputs(m gateway.Model) []string {
 				}
 			}
 		}
-		if len(out) > 0 {
+		if len(out) > 1 {
 			return out
 		}
+		return nil
 	}
 	if m.Vision {
 		return []string{"text", "image"}
 	}
 	return nil
+}
+
+func openCodeReasons(m gateway.Model) bool {
+	if len(m.Efforts) == 0 {
+		return m.Reasoning
+	}
+	for _, want := range []string{"low", "medium", "high"} {
+		if matchModelEffort(m.Efforts, want) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func openCodeVariants(m gateway.Model, api gateway.Protocol) orderedJSON {
+	if len(m.Efforts) == 0 {
+		return nil
+	}
+	out := orderedJSON{}
+	for _, e := range catalog.ByStrength(m.Efforts) {
+		if slices.ContainsFunc(out, func(p jsonPair) bool { return p.k == e }) {
+			continue
+		}
+		if api == gateway.ProtoAnthropic {
+			out = append(out, jsonPair{k: e, v: openCodeAnthropicVariant(m, e)})
+		} else {
+			out = append(out, jsonPair{k: e, v: map[string]any{"reasoningEffort": e}})
+		}
+	}
+	return out
+}
+
+func openCodeAnthropicVariant(m gateway.Model, level string) map[string]any {
+	if catalog.EffortLevel(level) == "none" {
+		return map[string]any{"thinking": map[string]any{"type": "disabled"}}
+	}
+	if gateway.AsksAdaptively(m.ID) {
+		th := map[string]any{"type": "adaptive"}
+		if gateway.AdaptiveClaude(m.ID) {
+			th["display"] = "summarized"
+		}
+		return map[string]any{
+			"thinking":      th,
+			"output_config": map[string]any{"effort": level},
+		}
+	}
+	ceiling := 32000
+	if m.MaxOutput > 0 && m.MaxOutput < ceiling {
+		ceiling = m.MaxOutput
+	}
+	budget := gateway.ThinkingBudget(level)
+	if ceiling > 1 && budget >= ceiling {
+		budget = ceiling - 1
+	}
+	return map[string]any{
+		"thinking": map[string]any{
+			"type":          "enabled",
+			"budget_tokens": budget,
+		},
+	}
 }
 
 func (o OpenCode) Preview(home string, spec ApplySpec) []string {
@@ -118,6 +212,10 @@ func (o OpenCode) Apply(home string, spec ApplySpec) error {
 
 	modelMap := make(map[string]any, len(models))
 	for _, m := range models {
+		api := m.Protocol
+		if spec.Protocol != "" {
+			api = spec.Protocol
+		}
 		name := m.Name
 		if name == "" {
 			name = m.ID
@@ -141,8 +239,11 @@ func (o OpenCode) Apply(home string, spec ApplySpec) error {
 				"output":  maxOut,
 			}
 		}
-		if m.Reasoning {
+		if openCodeReasons(m) {
 			entry["reasoning"] = true
+		}
+		if variants := openCodeVariants(m, api); len(variants) > 0 {
+			entry["variants"] = variants
 		}
 		if m.Cost != nil {
 			entry["cost"] = map[string]any{

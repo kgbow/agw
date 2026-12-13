@@ -147,13 +147,90 @@ func (m mdModel) window() int {
 	return ctx
 }
 
-func (m mdModel) efforts() []string {
+// EffortRank orders thinking/reasoning effort levels from weakest to strongest.
+var EffortRank = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// EffortLevel normalizes vendor effort aliases to canonical names.
+func EffortLevel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "none", "disabled":
+		return "none"
+	case "minimal", "min":
+		return "minimal"
+	case "low", "light":
+		return "low"
+	case "medium", "med", "moderate", "normal":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "extra_high", "extra-high", "very_high":
+		return "xhigh"
+	case "max", "ultra":
+		return "max"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// ByStrength sorts effort levels from weakest to strongest using EffortRank.
+func ByStrength(efforts []string) []string {
+	rank := func(e string) int {
+		if i := slices.Index(EffortRank, EffortLevel(e)); i >= 0 {
+			return i
+		}
+		return len(EffortRank)
+	}
+	out := slices.Clone(efforts)
+	slices.SortStableFunc(out, func(a, b string) int { return rank(a) - rank(b) })
+	return out
+}
+
+var reasoningOffProviders = map[string]struct{}{
+	"deepseek":              {},
+	"kimi-code-plan-cn":     {},
+	"kimi-code-plan-global": {},
+}
+
+func (m mdModel) efforts(providerID string) []string {
+	var out []string
+	toggle := false
 	for _, opt := range m.ReasoningOptions {
-		if strings.EqualFold(opt.Type, "effort") && len(opt.Values) > 0 {
-			return slices.Clone(opt.Values)
+		switch strings.ToLower(opt.Type) {
+		case "toggle":
+			toggle = true
+		case "effort":
+			if len(opt.Values) > 0 {
+				out = slices.Clone(opt.Values)
+			}
 		}
 	}
-	return nil
+	if _, ok := reasoningOffProviders[strings.ToLower(providerID)]; ok && toggle && len(out) > 0 && !slices.Contains(out, "none") {
+		out = append([]string{"none"}, out...)
+	}
+	return out
+}
+
+func (p mdProvider) levels(m mdModel, providerID string) []string {
+	if e := m.efforts(providerID); len(e) > 0 || !m.Reasoning || m.Family == "" {
+		return e
+	}
+	var kinID, kinDate string
+	var kin []string
+	for id, x := range p.Models {
+		if x.Family != m.Family || !x.Reasoning || id == m.ID {
+			continue
+		}
+		if m.ReleaseDate != "" && x.ReleaseDate > m.ReleaseDate {
+			continue
+		}
+		if kin != nil && (x.ReleaseDate < kinDate || (x.ReleaseDate == kinDate && id <= kinID)) {
+			continue
+		}
+		if e := x.efforts(providerID); len(e) > 0 {
+			kinID, kinDate, kin = id, x.ReleaseDate, e
+		}
+	}
+	return kin
 }
 
 // CachePath returns ~/.cache/agw/models.dev.json (respecting $XDG_CACHE_HOME).
@@ -327,7 +404,7 @@ func Parse(raw []byte, source string) (*Index, error) {
 				continue
 			}
 
-			spec := buildSpec(provID, id, m)
+			spec := buildSpec(provID, id, m, p.levels(m, provID))
 			rank := scoreSpec(provID, spec)
 			idx.totalCount++
 
@@ -363,7 +440,7 @@ func Parse(raw []byte, source string) (*Index, error) {
 	return idx, nil
 }
 
-func buildSpec(provID, id string, m mdModel) Spec {
+func buildSpec(provID, id string, m mdModel, efforts []string) Spec {
 	ctxWin := m.window()
 	maxOut := m.Limit.Output
 	if maxOut < 0 {
@@ -373,7 +450,6 @@ func buildSpec(provID, id string, m mdModel) Spec {
 		maxOut = ctxWin
 	}
 
-	efforts := m.efforts()
 	inMod := normalizeModalities(m.Modalities.Input)
 	outMod := normalizeModalities(m.Modalities.Output)
 	vision := slices.Contains(inMod, "image")
