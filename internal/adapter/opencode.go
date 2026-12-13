@@ -1,0 +1,179 @@
+package adapter
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+
+	"agw/internal/configedit"
+	"agw/internal/gateway"
+)
+
+// OpenCode adapts OpenCode CLI (~/.config/opencode/opencode.json or .jsonc).
+type OpenCode struct{}
+
+func (OpenCode) ID() string                      { return "opencode" }
+func (OpenCode) Name() string                    { return "OpenCode" }
+func (OpenCode) Aliases() []string               { return []string{"oc"} }
+func (OpenCode) SupportsMultiModel() bool        { return true }
+func (OpenCode) SupportsProtocolPick() bool      { return true }
+func (OpenCode) FixedProtocol() gateway.Protocol { return gateway.ProtoAuto }
+
+func (OpenCode) configDir(home string) string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "opencode")
+	}
+	return filepath.Join(home, ".config", "opencode")
+}
+
+func (o OpenCode) configPath(home string) string {
+	dir := o.configDir(home)
+	jsonc := filepath.Join(dir, "opencode.jsonc")
+	if _, err := os.Stat(jsonc); err == nil {
+		return jsonc
+	}
+	return filepath.Join(dir, "opencode.json")
+}
+
+func (o OpenCode) Detect(home string) bool {
+	if _, err := exec.LookPath("opencode"); err == nil {
+		return true
+	}
+	_, err := os.Stat(o.configDir(home))
+	return err == nil
+}
+
+func (o OpenCode) TargetFiles(home string) []string {
+	return []string{o.configPath(home)}
+}
+
+func (o OpenCode) CurrentSummary(home string) string {
+	p := o.configPath(home)
+	model, _ := configedit.GetJSON(p, "model")
+	if model == "" {
+		return "not configured"
+	}
+	return fmt.Sprintf("model=%s", model)
+}
+
+func openCodeNPM(proto gateway.Protocol) string {
+	switch proto {
+	case gateway.ProtoOpenAIResponses:
+		return "@ai-sdk/openai"
+	case gateway.ProtoAnthropic:
+		return "@ai-sdk/anthropic"
+	default:
+		return "@ai-sdk/openai-compatible"
+	}
+}
+
+func openCodeInputs(m gateway.Model) []string {
+	if len(m.InputModalities) > 0 {
+		out := make([]string, 0, len(m.InputModalities))
+		for _, k := range m.InputModalities {
+			switch k {
+			case "text", "image", "audio", "video", "pdf":
+				if !slices.Contains(out, k) {
+					out = append(out, k)
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if m.Vision {
+		return []string{"text", "image"}
+	}
+	return nil
+}
+
+func (o OpenCode) Preview(home string, spec ApplySpec) []string {
+	provID := providerOrDefault(spec.ProviderID)
+	models := EnsurePrimaryIncluded(spec.Primary, spec.Models)
+	baseV1 := gateway.NormalizeBaseURL(spec.BaseURL) + "/v1"
+	protoDesc := "auto per model (OpenCode 2 npm override)"
+	if spec.Protocol != "" {
+		protoDesc = fmt.Sprintf("%s (%s)", spec.Protocol, openCodeNPM(spec.Protocol))
+	}
+	return []string{
+		fmt.Sprintf("file: %s", o.configPath(home)),
+		fmt.Sprintf("model = %q", provID+"/"+spec.Primary.ID),
+		fmt.Sprintf("provider.%s.options.baseURL = %q", provID, baseV1),
+		fmt.Sprintf("protocol = %s, synced models = %d", protoDesc, len(models)),
+	}
+}
+
+func (o OpenCode) Apply(home string, spec ApplySpec) error {
+	provID := providerOrDefault(spec.ProviderID)
+	models := EnsurePrimaryIncluded(spec.Primary, spec.Models)
+	baseV1 := gateway.NormalizeBaseURL(spec.BaseURL) + "/v1"
+
+	providerNPM := "@ai-sdk/openai-compatible"
+	if spec.Protocol != "" {
+		providerNPM = openCodeNPM(spec.Protocol)
+	}
+
+	modelMap := make(map[string]any, len(models))
+	for _, m := range models {
+		name := m.Name
+		if name == "" {
+			name = m.ID
+		}
+		entry := map[string]any{
+			"name": name,
+		}
+		if in := openCodeInputs(m); len(in) > 0 {
+			entry["modalities"] = map[string]any{
+				"input":  in,
+				"output": []string{"text"},
+			}
+		}
+		if m.ContextWindow > 0 || m.MaxOutput > 0 {
+			maxOut := m.MaxOutput
+			if m.ContextWindow > 0 && maxOut > m.ContextWindow {
+				maxOut = m.ContextWindow
+			}
+			entry["limit"] = map[string]any{
+				"context": m.ContextWindow,
+				"output":  maxOut,
+			}
+		}
+		if m.Reasoning {
+			entry["reasoning"] = true
+		}
+		if m.Cost != nil {
+			entry["cost"] = map[string]any{
+				"input":       m.Cost.Input,
+				"output":      m.Cost.Output,
+				"cache_read":  m.Cost.CacheRead,
+				"cache_write": m.Cost.CacheWrite,
+			}
+		}
+		// In auto mode, override per-model npm package when it differs from the provider default.
+		if spec.Protocol == "" {
+			if npm := openCodeNPM(m.Protocol); npm != providerNPM {
+				entry["provider"] = map[string]any{"npm": npm}
+			}
+		}
+		modelMap[m.ID] = entry
+	}
+
+	block := map[string]any{
+		"npm":  providerNPM,
+		"name": provID,
+		"options": map[string]any{
+			"baseURL":     baseV1,
+			"apiKey":      spec.APIKey,
+			"setCacheKey": true,
+		},
+		"models": modelMap,
+	}
+
+	return configedit.PatchJSON(o.configPath(home), []configedit.KV{
+		{Path: "provider." + configedit.EscapeJSONKey(provID), Value: block},
+		{Path: "model", Value: provID + "/" + spec.Primary.ID},
+	}, nil)
+}

@@ -1,0 +1,19 @@
+# Compiled binaries
+/agw
+/dist/
+*.exe
+*.test
+*.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local secrets / env files
+.env
+.env.local

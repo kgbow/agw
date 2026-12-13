@@ -1,0 +1,232 @@
+package configedit
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+// TOMLKV is a key and its already-formatted TOML value literal (e.g. `"newapi"`).
+type TOMLKV struct {
+	Key   string
+	Value string
+}
+
+// PatchTOML updates top-level scalar keys and replaces (or appends) one [table]
+// block while leaving all other keys, tables, and comments untouched.
+// The resulting document is validated with go-toml/v2 before being written.
+func PatchTOML(path string, top []TOMLKV, tableHeader string, tableKVs []TOMLKV) error {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		raw = nil
+	} else if err != nil {
+		return err
+	}
+	raw = bytes.TrimPrefix(raw, utf8BOM)
+
+	crlf := bytes.Contains(raw, []byte("\r\n"))
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+
+	var lines []string
+	if len(text) > 0 {
+		lines = strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	}
+
+	// 1. Patch top-level keys (everything before the first [table] header).
+	lines = setTOMLTopLines(lines, top)
+
+	// 2. Patch or append the target [tableHeader] block.
+	if tableHeader != "" {
+		lines = setTOMLTableLines(lines, tableHeader, tableKVs)
+	}
+
+	out := strings.Join(lines, "\n") + "\n"
+
+	// Validate resulting TOML before touching disk.
+	var check map[string]any
+	if err := toml.Unmarshal([]byte(out), &check); err != nil {
+		return fmt.Errorf("generated invalid TOML for %s: %w", path, err)
+	}
+
+	if crlf {
+		out = strings.ReplaceAll(out, "\n", "\r\n")
+	}
+	return WriteAtomic(path, []byte(out), 0o600)
+}
+
+func isTableHeaderLine(line string) (string, bool) {
+	t := strings.TrimSpace(line)
+	if len(t) < 3 || t[0] != '[' {
+		return "", false
+	}
+	// Strip trailing inline comment outside quotes.
+	end := -1
+	inQuote := byte(0)
+	for i := 1; i < len(t); i++ {
+		c := t[i]
+		if inQuote != 0 {
+			if c == '\\' && inQuote == '"' && i+1 < len(t) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			continue
+		}
+		if c == ']' {
+			// Array-of-tables [[foo]] still starts a new section.
+			if i+1 < len(t) && t[i+1] == ']' && t[1] == '[' {
+				return "", true
+			}
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return "", false
+	}
+	rest := strings.TrimSpace(t[end+1:])
+	if rest != "" && !strings.HasPrefix(rest, "#") {
+		return "", false
+	}
+	name := strings.TrimSpace(t[1:end])
+	return normalizeTOMLHeader(name), true
+}
+
+func normalizeTOMLHeader(raw string) string {
+	// Collapse spaces around dots for comparison, e.g. "model_providers . newapi" -> "model_providers.newapi"
+	parts := strings.Split(raw, ".")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return strings.Join(parts, ".")
+}
+
+func tomlLineKey(line string) (string, bool) {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "[") {
+		return "", false
+	}
+	idx := strings.IndexByte(t, '=')
+	if idx <= 0 {
+		return "", false
+	}
+	k := strings.TrimSpace(t[:idx])
+	k = strings.Trim(k, `"'`)
+	return k, true
+}
+
+func setTOMLTopLines(lines []string, kvs []TOMLKV) []string {
+	if len(kvs) == 0 {
+		return lines
+	}
+	firstTable := len(lines)
+	for i, l := range lines {
+		if _, ok := isTableHeaderLine(l); ok {
+			firstTable = i
+			break
+		}
+	}
+
+	topPart := append([]string(nil), lines[:firstTable]...)
+	rest := lines[firstTable:]
+
+	for _, kv := range kvs {
+		newLine := fmt.Sprintf("%s = %s", kv.Key, kv.Value)
+		replaced := false
+		for i, l := range topPart {
+			if k, ok := tomlLineKey(l); ok && k == kv.Key {
+				topPart[i] = newLine
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			// Insert before trailing blank lines of the top section.
+			insertAt := len(topPart)
+			for insertAt > 0 && strings.TrimSpace(topPart[insertAt-1]) == "" {
+				insertAt--
+			}
+			topPart = append(topPart[:insertAt], append([]string{newLine}, topPart[insertAt:]...)...)
+		}
+	}
+
+	// Ensure a blank line separates top-level keys from the first table.
+	if len(rest) > 0 && len(topPart) > 0 && strings.TrimSpace(topPart[len(topPart)-1]) != "" {
+		topPart = append(topPart, "")
+	}
+	return append(topPart, rest...)
+}
+
+func setTOMLTableLines(lines []string, header string, kvs []TOMLKV) []string {
+	target := normalizeTOMLHeader(header)
+	block := make([]string, 0, len(kvs)+1)
+	block = append(block, "["+header+"]")
+	for _, kv := range kvs {
+		block = append(block, fmt.Sprintf("%s = %s", kv.Key, kv.Value))
+	}
+
+	start := -1
+	for i, l := range lines {
+		if name, ok := isTableHeaderLine(l); ok && name == target {
+			start = i
+			break
+		}
+	}
+
+	if start >= 0 {
+		end := len(lines)
+		for i := start + 1; i < len(lines); i++ {
+			if _, ok := isTableHeaderLine(lines[i]); ok {
+				end = i
+				break
+			}
+		}
+		// Keep a separating blank line if another table follows.
+		if end < len(lines) {
+			block = append(block, "")
+		}
+		out := make([]string, 0, len(lines)-end+start+len(block))
+		out = append(out, lines[:start]...)
+		out = append(out, block...)
+		out = append(out, lines[end:]...)
+		return out
+	}
+
+	// Append new table at the end.
+	out := append([]string(nil), lines...)
+	if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+		out = append(out, "")
+	}
+	out = append(out, block...)
+	return out
+}
+
+// GetTOMLTop reads a top-level string value from a TOML file.
+func GetTOMLTop(path, key string) (string, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	b = bytes.TrimPrefix(b, utf8BOM)
+	var doc map[string]any
+	if err := toml.Unmarshal(b, &doc); err != nil {
+		return "", false
+	}
+	v, ok := doc[key]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}

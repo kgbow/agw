@@ -1,0 +1,188 @@
+package adapter
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+
+	"github.com/tidwall/gjson"
+
+	"agw/internal/configedit"
+	"agw/internal/gateway"
+)
+
+// Pi adapts Pi coding agent (~/.pi/agent/models.json and settings.json).
+type Pi struct{}
+
+func (Pi) ID() string                      { return "pi" }
+func (Pi) Name() string                    { return "Pi" }
+func (Pi) Aliases() []string               { return []string{"pi-agent"} }
+func (Pi) SupportsMultiModel() bool        { return true }
+func (Pi) SupportsProtocolPick() bool      { return true }
+func (Pi) FixedProtocol() gateway.Protocol { return gateway.ProtoAuto }
+
+func (Pi) dir(home string) string {
+	if d := os.Getenv("PI_CODING_AGENT_DIR"); d != "" {
+		return d
+	}
+	return filepath.Join(home, ".pi", "agent")
+}
+
+func (p Pi) Detect(home string) bool {
+	if _, err := exec.LookPath("pi"); err == nil {
+		return true
+	}
+	_, err := os.Stat(p.dir(home))
+	return err == nil
+}
+
+func (p Pi) TargetFiles(home string) []string {
+	d := p.dir(home)
+	return []string{
+		filepath.Join(d, "models.json"),
+		filepath.Join(d, "settings.json"),
+	}
+}
+
+func (p Pi) CurrentSummary(home string) string {
+	sp := filepath.Join(p.dir(home), "settings.json")
+	prov, _ := configedit.GetJSON(sp, "defaultProvider")
+	model, _ := configedit.GetJSON(sp, "defaultModel")
+	if prov == "" && model == "" {
+		return "not configured"
+	}
+	if prov == "" {
+		return fmt.Sprintf("model=%s", model)
+	}
+	return fmt.Sprintf("model=%s/%s", prov, model)
+}
+
+func (p Pi) Preview(home string, spec ApplySpec) []string {
+	d := p.dir(home)
+	provID := providerOrDefault(spec.ProviderID)
+	models := EnsurePrimaryIncluded(spec.Primary, spec.Models)
+	base := gateway.NormalizeBaseURL(spec.BaseURL)
+	protoDesc := "auto per model (anthropic uses root URL; openai uses /v1)"
+	if spec.Protocol != "" {
+		protoDesc = string(spec.Protocol)
+	}
+	return []string{
+		fmt.Sprintf("files: %s, %s", filepath.Join(d, "models.json"), filepath.Join(d, "settings.json")),
+		fmt.Sprintf("defaultProvider = %q, defaultModel = %q", provID, spec.Primary.ID),
+		fmt.Sprintf("providers.%s base=%q protocol=%s models=%d", provID, base, protoDesc, len(models)),
+	}
+}
+
+func (p Pi) Apply(home string, spec ApplySpec) error {
+	d := p.dir(home)
+	modelsPath := filepath.Join(d, "models.json")
+	settingsPath := filepath.Join(d, "settings.json")
+
+	provID := providerOrDefault(spec.ProviderID)
+	models := EnsurePrimaryIncluded(spec.Primary, spec.Models)
+	base := gateway.NormalizeBaseURL(spec.BaseURL)
+
+	providerAPI := gateway.ProtoOpenAIChat
+	if spec.Protocol != "" {
+		providerAPI = spec.Protocol
+	}
+	providerBaseURL := base + "/v1"
+	if providerAPI == gateway.ProtoAnthropic {
+		// Anthropic SDK appends /v1/messages itself, so root URL without /v1 is required.
+		providerBaseURL = base
+	}
+
+	items := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		api := m.Protocol
+		if spec.Protocol != "" {
+			api = spec.Protocol
+		}
+		if api == "" {
+			api = gateway.ProtoOpenAIChat
+		}
+		name := m.Name
+		if name == "" {
+			name = m.ID
+		}
+		item := map[string]any{
+			"id":        m.ID,
+			"name":      name,
+			"reasoning": m.Reasoning,
+		}
+		if m.Vision {
+			item["input"] = []string{"text", "image"}
+		}
+		if m.ContextWindow > 0 {
+			item["contextWindow"] = m.ContextWindow
+		}
+		if m.MaxOutput > 0 {
+			maxOut := m.MaxOutput
+			if m.ContextWindow > 0 && maxOut > m.ContextWindow {
+				maxOut = m.ContextWindow
+			}
+			item["maxTokens"] = maxOut
+		}
+		if m.Cost != nil {
+			item["cost"] = map[string]any{
+				"input":      m.Cost.Input,
+				"output":     m.Cost.Output,
+				"cacheRead":  m.Cost.CacheRead,
+				"cacheWrite": m.Cost.CacheWrite,
+			}
+		}
+
+		// Override per-model API/baseUrl when it differs from provider defaults.
+		if api == gateway.ProtoAnthropic {
+			if providerAPI != gateway.ProtoAnthropic {
+				item["api"] = string(gateway.ProtoAnthropic)
+			}
+			item["baseUrl"] = base
+		} else if api != providerAPI {
+			item["api"] = string(api)
+			if providerAPI == gateway.ProtoAnthropic {
+				item["baseUrl"] = base + "/v1"
+			}
+		}
+		items = append(items, item)
+	}
+
+	providerBlock := map[string]any{
+		"name":    provID,
+		"baseUrl": providerBaseURL,
+		"api":     string(providerAPI),
+		"apiKey":  spec.APIKey,
+		"compat":  map[string]any{"sendSessionAffinityHeaders": true},
+		"models":  items,
+	}
+
+	if err := configedit.PatchJSON(modelsPath, []configedit.KV{
+		{Path: "providers." + configedit.EscapeJSONKey(provID), Value: providerBlock},
+	}, nil); err != nil {
+		return err
+	}
+
+	kvs := []configedit.KV{
+		{Path: "defaultProvider", Value: provID},
+		{Path: "defaultModel", Value: spec.Primary.ID},
+	}
+
+	// If the user maintains an enabledModels allowlist, include the picked model
+	// so Pi does not ignore defaultModel on startup.
+	if raw, exists, err := configedit.ReadJSONRaw(settingsPath); err == nil && exists {
+		if em := gjson.GetBytes(raw, "enabledModels"); em.Exists() && em.IsArray() {
+			var list []string
+			if json.Unmarshal([]byte(em.Raw), &list) == nil && len(list) > 0 {
+				ref := provID + "/" + spec.Primary.ID
+				if !slices.Contains(list, ref) {
+					kvs = append(kvs, configedit.KV{Path: "enabledModels", Value: append(list, ref)})
+				}
+			}
+		}
+	}
+
+	return configedit.PatchJSON(settingsPath, kvs, nil)
+}

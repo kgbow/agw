@@ -1,0 +1,78 @@
+package adapter
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"agw/internal/gateway"
+)
+
+// ApplySpec carries the normalized gateway + model selection passed to an adapter.
+type ApplySpec struct {
+	ProviderID string           // sanitized provider key, e.g. "newapi"
+	BaseURL    string           // normalized root URL without /v1 or trailing /
+	APIKey     string           // bearer / API key
+	EnvKey     string           // optional env var name (used by Codex env_key mode)
+	Primary    gateway.Model    // primary selected model
+	Models     []gateway.Model  // models synced to picker (OpenCode / Pi)
+	Protocol   gateway.Protocol // optional explicit override; empty means auto per model
+}
+
+// Adapter defines how agw detects, previews, and writes config for one coding agent.
+type Adapter interface {
+	ID() string
+	Name() string
+	Aliases() []string
+	SupportsMultiModel() bool
+	SupportsProtocolPick() bool
+	FixedProtocol() gateway.Protocol
+	Detect(home string) bool
+	TargetFiles(home string) []string
+	CurrentSummary(home string) string
+	Preview(home string, spec ApplySpec) []string
+	Apply(home string, spec ApplySpec) error
+}
+
+// All returns the supported agents in display order.
+func All() []Adapter {
+	return []Adapter{
+		Claude{},
+		Codex{},
+		OpenCode{},
+		Pi{},
+	}
+}
+
+// Find looks up an adapter by ID or alias (case-insensitive).
+func Find(name string) (Adapter, error) {
+	q := strings.ToLower(strings.TrimSpace(name))
+	for _, a := range All() {
+		if a.ID() == q || slices.Contains(a.Aliases(), q) {
+			return a, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown agent %q (supported: claude, codex, opencode, pi)", name)
+}
+
+// EnsurePrimaryIncluded returns models with primary guaranteed to be present and deduplicated.
+func EnsurePrimaryIncluded(primary gateway.Model, list []gateway.Model) []gateway.Model {
+	out := make([]gateway.Model, 0, len(list)+1)
+	seen := map[string]bool{}
+	if primary.ID != "" {
+		out = append(out, primary)
+		seen[primary.ID] = true
+	}
+	for _, m := range list {
+		if m.ID == "" || seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+func providerOrDefault(id string) string {
+	return gateway.SanitizeProviderID(id)
+}
