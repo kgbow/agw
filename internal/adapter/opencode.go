@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 
-	"agw/internal/configedit"
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 // OpenCode adapts OpenCode CLI (~/.config/opencode/opencode.json or .jsonc).

@@ -1,5 +1,6 @@
 GO ?= $(shell which go 2>/dev/null || echo $(HOME)/.local/go/bin/go)
-LDFLAGS := -s -w
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build test build-linux-amd64 build-linux-arm64 clean
 

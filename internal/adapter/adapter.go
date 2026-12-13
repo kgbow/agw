@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 // ApplySpec carries the normalized gateway + model selection passed to an adapter.

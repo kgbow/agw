@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"agw/internal/configedit"
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 // Codex adapts OpenAI's Codex CLI (~/.codex/config.toml).

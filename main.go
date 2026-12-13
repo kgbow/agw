@@ -9,14 +9,14 @@ import (
 	"slices"
 	"strings"
 
-	"agw/internal/adapter"
-	"agw/internal/catalog"
-	"agw/internal/configedit"
-	"agw/internal/gateway"
-	"agw/internal/tui"
+	"github.com/kgbow/agw/internal/adapter"
+	"github.com/kgbow/agw/internal/catalog"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
+	"github.com/kgbow/agw/internal/tui"
 )
 
-const version = "0.1.0"
+var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

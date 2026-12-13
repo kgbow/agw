@@ -10,8 +10,8 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"agw/internal/configedit"
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 // Pi adapts Pi coding agent (~/.pi/agent/models.json and settings.json).

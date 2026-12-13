@@ -1,6 +1,6 @@
-module agw
+module github.com/kgbow/agw
 
-go 1.27.5
+go 1.24
 
 require (
 	github.com/charmbracelet/huh v1.0.1

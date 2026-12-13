@@ -34,12 +34,33 @@
 
 ---
 
-## 安装与编译
+## 安装
 
-### 要求
-- Go 1.22+（编译阶段需要；编译出的静态二进制在目标 Linux 服务器上零依赖运行）
+### 方式一：一键脚本安装（推荐，无需 Go 环境、无需 sudo）
+自动检测 Linux/macOS 与 amd64/arm64 架构，从 GitHub Releases 下载预编译静态二进制并校验 SHA256，默认安装到 `~/.local/bin/agw`：
 
-### 编译
+```bash
+curl -fsSL https://raw.githubusercontent.com/kgbow/agw/master/scripts/install.sh | sh
+```
+
+常用自定义选项：
+```bash
+# 指定版本或安装目录
+curl -fsSL https://raw.githubusercontent.com/kgbow/agw/master/scripts/install.sh | VERSION=v0.1.0 INSTALL_DIR=/usr/local/bin sh
+
+# 国内 Linux 服务器可使用 GitHub 加速代理（示例）
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/kgbow/agw/master/scripts/install.sh | GH_PROXY=https://gh-proxy.com sh
+```
+
+### 方式二：直接下载 Release 二进制
+在 [GitHub Releases](https://github.com/kgbow/agw/releases) 页面下载对应平台的压缩包（`agw_linux_amd64.tar.gz`、`agw_linux_arm64.tar.gz`、`agw_darwin_arm64.tar.gz` 等），解压后放到 `PATH` 即可。
+
+### 方式三：使用 `go install`（需 Go 1.24+）
+```bash
+go install github.com/kgbow/agw@latest
+```
+
+### 方式四：源码编译
 ```bash
 git clone https://github.com/kgbow/agw.git
 cd agw
@@ -47,12 +68,9 @@ cd agw
 # 编译当前平台二进制
 make build
 
-# 交叉编译 Linux 静态二进制（上传到远程服务器即可直接运行）
+# 交叉编译 Linux 静态二进制
 make build-linux-amd64
 make build-linux-arm64
-
-# 可选：安装到 ~/.local/bin
-install -m 755 agw ~/.local/bin/agw
 ```
 
 ---

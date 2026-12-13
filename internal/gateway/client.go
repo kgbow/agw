@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"agw/internal/catalog"
+	"github.com/kgbow/agw/internal/catalog"
 )
 
 // Protocol is the wire API dialect used to talk to the gateway.

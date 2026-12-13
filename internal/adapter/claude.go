@@ -6,8 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"agw/internal/configedit"
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 // Claude adapts Anthropic's Claude Code CLI (~/.claude/settings.json).

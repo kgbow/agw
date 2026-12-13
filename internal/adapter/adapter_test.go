@@ -8,9 +8,9 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
 
-	"agw/internal/catalog"
-	"agw/internal/configedit"
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/catalog"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 func TestClaudeAdapter(t *testing.T) {

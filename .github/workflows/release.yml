@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Building release for ${TAG}"
+
+      - name: Run tests
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build release archives
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          targets=(
+            "linux amd64 tar.gz"
+            "linux arm64 tar.gz"
+            "darwin amd64 tar.gz"
+            "darwin arm64 tar.gz"
+            "windows amd64 zip"
+          )
+
+          for t in "${targets[@]}"; do
+            read -r goos goarch ext <<< "$t"
+            stage="dist/stage_${goos}_${goarch}"
+            mkdir -p "$stage"
+            bin="agw"
+            if [ "$goos" = "windows" ]; then
+              bin="agw.exe"
+            fi
+            echo "Building ${goos}/${goarch} ..."
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
+              -o "${stage}/${bin}" .
+            cp README.md LICENSE "$stage/"
+
+            archive="agw_${goos}_${goarch}.${ext}"
+            if [ "$ext" = "tar.gz" ]; then
+              tar -C "$stage" -czf "dist/${archive}" "$bin" README.md LICENSE
+            else
+              (cd "$stage" && zip -q "../${archive}" "$bin" README.md LICENSE)
+            fi
+            rm -rf "$stage"
+          done
+
+          (cd dist && sha256sum agw_* > checksums.txt)
+          ls -lh dist/
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/agw_* dist/checksums.txt --clobber
+          else
+            gh release create "$TAG" dist/agw_* dist/checksums.txt \
+              --title "agw ${TAG}" \
+              --generate-notes
+          fi

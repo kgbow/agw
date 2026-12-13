@@ -8,10 +8,10 @@ import (
 
 	"github.com/charmbracelet/huh"
 
-	"agw/internal/adapter"
-	"agw/internal/catalog"
-	"agw/internal/configedit"
-	"agw/internal/gateway"
+	"github.com/kgbow/agw/internal/adapter"
+	"github.com/kgbow/agw/internal/catalog"
+	"github.com/kgbow/agw/internal/configedit"
+	"github.com/kgbow/agw/internal/gateway"
 )
 
 const addGatewaySentinel = "__add_new_gateway__"

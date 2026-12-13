@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"agw/internal/catalog"
+	"github.com/kgbow/agw/internal/catalog"
 )
 
 func TestNormalizeBaseURL(t *testing.T) {
