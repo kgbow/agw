@@ -59,6 +59,40 @@ func GetJSON(path, keyPath string) (string, bool) {
 	return res.String(), true
 }
 
+// HasJSON reports whether keyPath exists in a JSON/JSONC file.
+func HasJSON(path, keyPath string) bool {
+	raw, exists, err := ReadJSONRaw(path)
+	if err != nil || !exists {
+		return false
+	}
+	return gjson.GetBytes(raw, keyPath).Exists()
+}
+
+// ListJSONObjectKeys returns the child keys of a JSON object at keyPath in file order.
+func ListJSONObjectKeys(path, keyPath string) []string {
+	raw, exists, err := ReadJSONRaw(path)
+	if err != nil || !exists {
+		return nil
+	}
+	var target gjson.Result
+	if keyPath == "" {
+		target = gjson.ParseBytes(raw)
+	} else {
+		target = gjson.GetBytes(raw, keyPath)
+	}
+	if !target.Exists() || !target.IsObject() {
+		return nil
+	}
+	var keys []string
+	target.ForEach(func(key, _ gjson.Result) bool {
+		if k := key.String(); k != "" {
+			keys = append(keys, k)
+		}
+		return true
+	})
+	return keys
+}
+
 // PatchJSON updates and deletes specific paths in a JSON/JSONC file while
 // keeping unrelated keys intact, then formats cleanly and writes atomically.
 func PatchJSON(path string, set []KV, del []string) error {

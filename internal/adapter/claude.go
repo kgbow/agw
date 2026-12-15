@@ -39,6 +39,13 @@ func (c Claude) TargetFiles(home string) []string {
 	return []string{c.settingsPath(home)}
 }
 
+func (c Claude) ConfiguredProviders(home string) []string {
+	if base, ok := configedit.GetJSON(c.settingsPath(home), "env.ANTHROPIC_BASE_URL"); ok && base != "" {
+		return []string{base}
+	}
+	return nil
+}
+
 func (c Claude) CurrentSummary(home string) string {
 	p := c.settingsPath(home)
 	model, _ := configedit.GetJSON(p, "model")
@@ -77,4 +84,38 @@ func (c Claude) Apply(home string, spec ApplySpec) error {
 		{Path: "env.ANTHROPIC_SMALL_FAST_MODEL", Value: m},
 	}
 	return configedit.PatchJSON(c.settingsPath(home), set, []string{"env.ANTHROPIC_MODEL"})
+}
+
+func (c Claude) Remove(home string, spec RemoveSpec) (bool, []string, error) {
+	p := c.settingsPath(home)
+	curBase, hasBase := configedit.GetJSON(p, "env.ANTHROPIC_BASE_URL")
+	_, hasToken := configedit.GetJSON(p, "env.ANTHROPIC_AUTH_TOKEN")
+	if !hasBase && !hasToken {
+		return false, nil, nil
+	}
+	if spec.BaseURL != "" && gateway.NormalizeBaseURL(curBase) != gateway.NormalizeBaseURL(spec.BaseURL) {
+		return false, nil, nil
+	}
+
+	delKeys := []string{
+		"model",
+		"env.ANTHROPIC_BASE_URL",
+		"env.ANTHROPIC_AUTH_TOKEN",
+		"env.ANTHROPIC_MODEL",
+		"env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+		"env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+		"env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		"env.ANTHROPIC_SMALL_FAST_MODEL",
+	}
+	if err := configedit.PatchJSON(p, nil, delKeys); err != nil {
+		return false, nil, err
+	}
+	// Clean up empty "env": {} object if nothing else remains inside it.
+	if len(configedit.ListJSONObjectKeys(p, "env")) == 0 && configedit.HasJSON(p, "env") {
+		_ = configedit.PatchJSON(p, nil, []string{"env"})
+	}
+	return true, []string{
+		fmt.Sprintf("file: %s", p),
+		"removed custom ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, tier variables, and model",
+	}, nil
 }

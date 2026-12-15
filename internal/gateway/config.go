@@ -139,6 +139,32 @@ func (c *Config) Names() []string {
 	return names
 }
 
+// Delete removes a saved gateway profile by name and updates Default if needed.
+func (c *Config) Delete(name string) (Profile, string, bool) {
+	if len(c.Gateways) == 0 {
+		return Profile{}, "", false
+	}
+	key := strings.TrimSpace(name)
+	prof, ok := c.Gateways[key]
+	if !ok {
+		key = SanitizeProviderID(name)
+		prof, ok = c.Gateways[key]
+	}
+	if !ok {
+		return Profile{}, "", false
+	}
+	delete(c.Gateways, key)
+	if c.Default == key {
+		remaining := c.Names()
+		if len(remaining) > 0 {
+			c.Default = remaining[0]
+		} else {
+			c.Default = ""
+		}
+	}
+	return prof, key, true
+}
+
 // Resolve picks the effective gateway profile from explicit overrides, env vars, or saved config.
 func (c *Config) Resolve(profileName, urlOverride, keyOverride, providerOverride string) (Profile, string, error) {
 	var p Profile

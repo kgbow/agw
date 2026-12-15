@@ -19,7 +19,13 @@ type ApplySpec struct {
 	Protocol   gateway.Protocol // optional explicit override; empty means auto per model
 }
 
-// Adapter defines how agw detects, previews, and writes config for one coding agent.
+// RemoveSpec identifies which gateway/provider to remove from an agent's config.
+type RemoveSpec struct {
+	ProviderID string // provider key to remove (required for codex/opencode/pi)
+	BaseURL    string // optional: when set for Claude Code, only unwires if current base URL matches
+}
+
+// Adapter defines how agw detects, previews, writes, and removes config for one coding agent.
 type Adapter interface {
 	ID() string
 	Name() string
@@ -29,9 +35,11 @@ type Adapter interface {
 	FixedProtocol() gateway.Protocol
 	Detect(home string) bool
 	TargetFiles(home string) []string
+	ConfiguredProviders(home string) []string
 	CurrentSummary(home string) string
 	Preview(home string, spec ApplySpec) []string
 	Apply(home string, spec ApplySpec) error
+	Remove(home string, spec RemoveSpec) (removed bool, details []string, err error)
 }
 
 // All returns the supported agents in display order.

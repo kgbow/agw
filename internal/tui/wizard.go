@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/huh"
@@ -14,7 +16,10 @@ import (
 	"github.com/kgbow/agw/internal/gateway"
 )
 
-const addGatewaySentinel = "__add_new_gateway__"
+const (
+	addGatewaySentinel    = "__add_new_gateway__"
+	removeManageSentinel  = "__remove_or_manage__"
+)
 
 // PromptGatewayLogin interactively asks for gateway details and saves them into cfg.
 func PromptGatewayLogin(home string, cfg *gateway.Config, defaultName string) (gateway.Profile, string, error) {
@@ -125,7 +130,10 @@ func RunWizard(ctx context.Context, home string) error {
 			}
 			opts = append(opts, huh.NewOption(label, n))
 		}
-		opts = append(opts, huh.NewOption("+ Add / update a gateway", addGatewaySentinel))
+		opts = append(opts,
+			huh.NewOption("+ Add / update a gateway", addGatewaySentinel),
+			huh.NewOption("- Remove provider from agent(s) / delete saved gateway", removeManageSentinel),
+		)
 
 		selected := cfg.Default
 		if selected == "" {
@@ -134,7 +142,7 @@ func RunWizard(ctx context.Context, home string) error {
 		if err := huh.NewForm(
 			huh.NewGroup(
 				huh.NewSelect[string]().
-					Title("Select gateway").
+					Title("Select gateway or action").
 					Options(opts...).
 					Value(&selected),
 			),
@@ -142,12 +150,15 @@ func RunWizard(ctx context.Context, home string) error {
 			return err
 		}
 
-		if selected == addGatewaySentinel {
+		switch selected {
+		case removeManageSentinel:
+			return runRemoveMenu(home, cfg)
+		case addGatewaySentinel:
 			prof, profName, err = PromptGatewayLogin(home, cfg, "")
 			if err != nil {
 				return err
 			}
-		} else {
+		default:
 			prof = cfg.Gateways[selected]
 			profName = selected
 		}
@@ -395,6 +406,250 @@ func effectiveProbeProtocol(target adapter.Adapter, spec adapter.ApplySpec) gate
 		return spec.Primary.Protocol
 	}
 	return gateway.ProtoOpenAIChat
+}
+
+func runRemoveMenu(home string, cfg *gateway.Config) error {
+	action := "agent"
+	if err := huh.NewForm(
+		huh.NewGroup(
+			huh.NewSelect[string]().
+				Title("What would you like to remove?").
+				Options(
+					huh.NewOption("Remove a provider from agent config(s) (keeps other providers)", "agent"),
+					huh.NewOption("Delete a saved gateway profile from agw", "gateway"),
+				).
+				Value(&action),
+		),
+	).Run(); err != nil {
+		return err
+	}
+
+	if action == "gateway" {
+		names := cfg.Names()
+		if len(names) == 0 {
+			fmt.Println("No saved gateway profiles.")
+			return nil
+		}
+		opts := make([]huh.Option[string], 0, len(names))
+		for _, n := range names {
+			g := cfg.Gateways[n]
+			opts = append(opts, huh.NewOption(fmt.Sprintf("%s  (%s, provider=%s)", n, g.BaseURL, g.ProviderID), n))
+		}
+		chosen := names[0]
+		purge := false
+		confirm := true
+		if err := huh.NewForm(
+			huh.NewGroup(
+				huh.NewSelect[string]().
+					Title("Select saved gateway profile to delete").
+					Options(opts...).
+					Value(&chosen),
+				huh.NewConfirm().
+					Title("Also purge this provider from all agent configs (Claude/Codex/OpenCode/Pi)?").
+					Value(&purge),
+				huh.NewConfirm().
+					Title("Confirm deletion?").
+					Value(&confirm),
+			),
+		).Run(); err != nil {
+			return err
+		}
+		if !confirm {
+			fmt.Println("Cancelled.")
+			return nil
+		}
+		deleted, key, ok := cfg.Delete(chosen)
+		if !ok {
+			return fmt.Errorf("gateway %q not found", chosen)
+		}
+		if err := gateway.SaveConfig(home, cfg); err != nil {
+			return err
+		}
+		fmt.Printf("Deleted saved gateway %q (%s)\n", key, deleted.BaseURL)
+		if purge {
+			return RemoveFromAgents(home, adapter.All(), adapter.RemoveSpec{
+				ProviderID: deleted.ProviderID,
+				BaseURL:    deleted.BaseURL,
+			}, true)
+		}
+		return nil
+	}
+
+	// Remove a provider from one agent or all agents.
+	allAgents := adapter.All()
+	agentOpts := make([]huh.Option[string], 0, len(allAgents)+1)
+	for _, a := range allAgents {
+		agentOpts = append(agentOpts, huh.NewOption(fmt.Sprintf("%-12s  %s", a.Name(), a.CurrentSummary(home)), a.ID()))
+	}
+	agentOpts = append(agentOpts, huh.NewOption("All agents", "all"))
+
+	chosenAgent := allAgents[0].ID()
+	if err := huh.NewForm(
+		huh.NewGroup(
+			huh.NewSelect[string]().
+				Title("Select agent to clean up").
+				Options(agentOpts...).
+				Value(&chosenAgent),
+		),
+	).Run(); err != nil {
+		return err
+	}
+
+	var targets []adapter.Adapter
+	if chosenAgent == "all" {
+		targets = allAgents
+	} else {
+		a, err := adapter.Find(chosenAgent)
+		if err != nil {
+			return err
+		}
+		targets = []adapter.Adapter{a}
+	}
+
+	// Claude alone needs no provider selection: confirm and unwire directly.
+	if len(targets) == 1 && targets[0].ID() == "claude" {
+		confirm := true
+		if err := huh.NewForm(
+			huh.NewGroup(
+				huh.NewConfirm().
+					Title("Remove custom gateway env vars from Claude Code (keeps permissions/MCP)?").
+					Value(&confirm),
+			),
+		).Run(); err != nil {
+			return err
+		}
+		if !confirm {
+			fmt.Println("Cancelled.")
+			return nil
+		}
+		return RemoveFromAgents(home, targets, adapter.RemoveSpec{}, true)
+	}
+
+	// Collect candidate provider IDs from target agents + saved gateways.
+	var candidates []string
+	addCand := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
+		}
+	}
+	for _, a := range targets {
+		if a.ID() == "claude" {
+			continue
+		}
+		for _, p := range a.ConfiguredProviders(home) {
+			addCand(p)
+		}
+	}
+	for _, n := range cfg.Names() {
+		addCand(cfg.Gateways[n].ProviderID)
+	}
+
+	var provID string
+	if len(candidates) > 0 {
+		pOpts := make([]huh.Option[string], 0, len(candidates))
+		for _, c := range candidates {
+			pOpts = append(pOpts, huh.NewOption(c, c))
+		}
+		provID = candidates[0]
+		if err := huh.NewForm(
+			huh.NewGroup(
+				huh.NewSelect[string]().
+					Title("Select provider ID to remove").
+					Options(pOpts...).
+					Value(&provID),
+			),
+		).Run(); err != nil {
+			return err
+		}
+	} else {
+		if err := huh.NewForm(
+			huh.NewGroup(
+				huh.NewInput().
+					Title("Provider ID to remove").
+					Value(&provID).
+					Validate(func(s string) error {
+						if strings.TrimSpace(s) == "" {
+							return errors.New("provider ID cannot be empty")
+						}
+						return nil
+					}),
+			),
+		).Run(); err != nil {
+			return err
+		}
+	}
+
+	// Look up matching BaseURL from saved gateways so `-a all` can safely match Claude Code too.
+	var baseURL string
+	for _, n := range cfg.Names() {
+		g := cfg.Gateways[n]
+		if g.ProviderID == provID || n == provID {
+			baseURL = g.BaseURL
+			break
+		}
+	}
+
+	confirm := true
+	if err := huh.NewForm(
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title(fmt.Sprintf("Backup and remove provider %q from %s?", provID, chosenAgent)).
+				Value(&confirm),
+		),
+	).Run(); err != nil {
+		return err
+	}
+	if !confirm {
+		fmt.Println("Cancelled.")
+		return nil
+	}
+
+	return RemoveFromAgents(home, targets, adapter.RemoveSpec{
+		ProviderID: provID,
+		BaseURL:    baseURL,
+	}, true)
+}
+
+// RemoveFromAgents backs up and executes targeted removal across one or more adapters.
+func RemoveFromAgents(home string, targets []adapter.Adapter, spec adapter.RemoveSpec, doBackup bool) error {
+	anyRemoved := false
+	for _, a := range targets {
+		var snapDir string
+		if doBackup {
+			var err error
+			snapDir, err = configedit.BackupFiles(a.TargetFiles(home), gateway.BackupDir(home), a.ID())
+			if err != nil {
+				return fmt.Errorf("backup %s failed: %w", a.Name(), err)
+			}
+		}
+		removed, details, err := a.Remove(home, spec)
+		if err != nil {
+			return fmt.Errorf("remove from %s failed: %w", a.Name(), err)
+		}
+		if !removed {
+			if snapDir != "" {
+				_ = os.RemoveAll(snapDir)
+			}
+			continue
+		}
+		anyRemoved = true
+		fmt.Printf("Removed from %s:\n", a.Name())
+		for _, line := range details {
+			fmt.Printf("  - %s\n", line)
+		}
+		if snapDir != "" {
+			fmt.Printf("  - backup: %s\n", snapDir)
+		}
+	}
+	if !anyRemoved {
+		if spec.ProviderID != "" {
+			fmt.Printf("Nothing matching provider %q was found in the selected agent(s).\n", spec.ProviderID)
+		} else {
+			fmt.Println("No custom gateway configuration found to remove.")
+		}
+	}
+	return nil
 }
 
 func maskKey(k string) string {

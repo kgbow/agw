@@ -14,6 +14,7 @@ import (
 	"github.com/kgbow/agw/internal/configedit"
 	"github.com/kgbow/agw/internal/gateway"
 	"github.com/kgbow/agw/internal/tui"
+	"github.com/kgbow/agw/internal/updater"
 )
 
 var version = "dev"
@@ -45,6 +46,8 @@ func run(args []string) error {
 		return nil
 	case "login":
 		return cmdLogin(home, args[1:])
+	case "logout", "delete-gateway":
+		return cmdLogout(home, args[1:])
 	case "gateways", "gw":
 		return cmdGateways(home)
 	case "models":
@@ -53,10 +56,14 @@ func run(args []string) error {
 		return cmdStatus(home)
 	case "apply":
 		return cmdApply(ctx, home, args[1:])
+	case "remove", "rm", "unwire":
+		return cmdRemove(home, args[1:])
 	case "restore":
 		return cmdRestore(home, args[1:])
 	case "sync-catalog", "sync":
 		return cmdSyncCatalog(ctx, home)
+	case "update", "self-update":
+		return cmdUpdate(ctx, args[1:])
 	case "test":
 		return cmdTest(ctx, home, args[1:])
 	default:
@@ -71,12 +78,15 @@ func printUsage() {
 Usage:
   agw                                 Launch interactive TUI wizard
   agw login [flags]                   Save or update a gateway profile
+  agw logout [flags] <name>           Delete a saved gateway profile (optional --purge)
   agw gateways                        List saved gateway profiles
   agw models [flags]                  Fetch and list models from the gateway
   agw status                          Show detected agents and current configs
   agw apply [flags]                   Apply gateway + model config non-interactively
-  agw restore -a <agent>              Restore the latest backup for an agent
+  agw remove -a <agent|all> [-p <id>] Remove a specific provider/gateway from agent(s)
+  agw restore -a <agent>              Restore the latest full-file backup for an agent
   agw sync-catalog                    Update local models.dev metadata cache
+  agw update [flags]                  Self-update agw binary from GitHub Releases
   agw test -a <agent> -m <model>      Send a 1-token probe to verify protocol & routing
 
 Supported agents:
@@ -95,7 +105,11 @@ Examples:
   agw apply -a codex -m gpt-5.3-codex --env-key NEWAPI_API_KEY
   agw apply -a opencode -m claude-sonnet-4-5 --models all
   agw apply -a pi -m deepseek-chat --protocol openai-completions
+  agw remove -a pi -p newapi
+  agw remove -a all -g newapi
+  agw logout newapi --purge
   agw restore -a claude
+  agw update
 `, version)
 }
 
@@ -339,6 +353,195 @@ func cmdApply(ctx context.Context, home string, args []string) error {
 		fmt.Println("Probe OK!")
 	}
 	return nil
+}
+
+func cmdLogout(home string, args []string) error {
+	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
+	nameFlag := fs.String("name", "", "saved gateway profile name")
+	purge := fs.Bool("purge", false, "also remove this provider/gateway from all agent configs")
+	noBackup := fs.Bool("no-backup", false, "skip automatic backup when --purge modifies agent configs")
+	if err := fs.Parse(flagsFirst(args, map[string]bool{"purge": true, "no-backup": true})); err != nil {
+		return err
+	}
+
+	targetName := strings.TrimSpace(*nameFlag)
+	if targetName == "" && fs.NArg() > 0 {
+		targetName = strings.TrimSpace(fs.Arg(0))
+	}
+	if targetName == "" {
+		return errors.New("usage: agw logout <gateway-name> [--purge]")
+	}
+
+	cfg, err := gateway.LoadConfig(home)
+	if err != nil {
+		return err
+	}
+	deleted, key, ok := cfg.Delete(targetName)
+	if !ok {
+		return fmt.Errorf("gateway profile %q not found", targetName)
+	}
+	if err := gateway.SaveConfig(home, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Deleted saved gateway %q (%s)\n", key, deleted.BaseURL)
+	if cfg.Default != "" {
+		fmt.Printf("Default gateway is now %q\n", cfg.Default)
+	}
+
+	if *purge {
+		return tui.RemoveFromAgents(home, adapter.All(), adapter.RemoveSpec{
+			ProviderID: deleted.ProviderID,
+			BaseURL:    deleted.BaseURL,
+		}, !*noBackup)
+	}
+	return nil
+}
+
+func cmdRemove(home string, args []string) error {
+	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
+	agentShort := fs.String("a", "", "target agent (claude|codex|opencode|pi|all)")
+	agentLong := fs.String("agent", "", "target agent (claude|codex|opencode|pi|all)")
+	provShort := fs.String("p", "", "provider id to remove")
+	provLong := fs.String("provider", "", "provider id to remove")
+	gwShort := fs.String("g", "", "saved gateway profile name to remove")
+	gwLong := fs.String("gateway", "", "saved gateway profile name to remove")
+	noBackup := fs.Bool("no-backup", false, "skip automatic config backup before removal")
+	if err := fs.Parse(flagsFirst(args, map[string]bool{"no-backup": true})); err != nil {
+		return err
+	}
+
+	chosenAgent := firstNonEmpty(*agentShort, *agentLong)
+	if chosenAgent == "" {
+		return errors.New("missing required flag: -a / --agent (claude|codex|opencode|pi|all)")
+	}
+
+	var targets []adapter.Adapter
+	if strings.EqualFold(chosenAgent, "all") {
+		targets = adapter.All()
+	} else {
+		a, err := adapter.Find(chosenAgent)
+		if err != nil {
+			return err
+		}
+		targets = []adapter.Adapter{a}
+	}
+
+	provID := firstNonEmpty(*provShort, *provLong)
+	gwName := firstNonEmpty(*gwShort, *gwLong)
+	var baseURL string
+
+	cfg, _ := gateway.LoadConfig(home)
+	if gwName != "" {
+		if cfg != nil {
+			if g, ok := cfg.Gateways[gwName]; ok {
+				if provID == "" {
+					provID = g.ProviderID
+				}
+				baseURL = g.BaseURL
+			} else if g, ok := cfg.Gateways[gateway.SanitizeProviderID(gwName)]; ok {
+				if provID == "" {
+					provID = g.ProviderID
+				}
+				baseURL = g.BaseURL
+			}
+		}
+		if provID == "" {
+			provID = gateway.SanitizeProviderID(gwName)
+		}
+	} else if provID != "" && cfg != nil {
+		for _, n := range cfg.Names() {
+			g := cfg.Gateways[n]
+			if g.ProviderID == provID || n == provID {
+				baseURL = g.BaseURL
+				break
+			}
+		}
+	}
+
+	needsProv := false
+	for _, a := range targets {
+		if a.ID() != "claude" {
+			needsProv = true
+			break
+		}
+	}
+	if needsProv && provID == "" {
+		var hints []string
+		for _, a := range targets {
+			if a.ID() == "claude" {
+				continue
+			}
+			if ps := a.ConfiguredProviders(home); len(ps) > 0 {
+				hints = append(hints, fmt.Sprintf("%s=%v", a.ID(), ps))
+			}
+		}
+		if len(hints) > 0 {
+			return fmt.Errorf("missing -p / --provider (or -g / --gateway); configured providers: %s", strings.Join(hints, ", "))
+		}
+		return errors.New("missing required flag: -p / --provider (or -g / --gateway)")
+	}
+
+	return tui.RemoveFromAgents(home, targets, adapter.RemoveSpec{
+		ProviderID: provID,
+		BaseURL:    baseURL,
+	}, !*noBackup)
+}
+
+func cmdUpdate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "only check latest release version without updating")
+	targetVer := fs.String("version", "", "target version tag (defaults to latest)")
+	proxy := fs.String("proxy", "", "GitHub mirror/proxy prefix (or set GH_PROXY)")
+	force := fs.Bool("force", false, "re-download even if already on target version")
+	if err := fs.Parse(flagsFirst(args, map[string]bool{"check": true, "force": true})); err != nil {
+		return err
+	}
+
+	fmt.Printf("Checking releases (current: %s) ...\n", version)
+	res, err := updater.Run(ctx, updater.Options{
+		CurrentVersion: version,
+		TargetVersion:  *targetVer,
+		Proxy:          *proxy,
+		CheckOnly:      *checkOnly,
+		Force:          *force,
+	})
+	if err != nil {
+		return err
+	}
+	if res.AlreadyCurrent {
+		fmt.Printf("agw is already up to date (%s).\n", res.TargetVersion)
+		return nil
+	}
+	if *checkOnly {
+		fmt.Printf("Update available: %s -> %s (run `agw update` to install)\n", version, res.TargetVersion)
+		return nil
+	}
+	fmt.Printf("Updated agw: %s -> %s (%s)\n", version, res.TargetVersion, res.ExePath)
+	return nil
+}
+
+// flagsFirst moves flag tokens ahead of positional arguments so commands like
+// `agw logout newapi --purge` work regardless of argument order.
+func flagsFirst(args []string, boolFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && !boolFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func cmdRestore(home string, args []string) error {

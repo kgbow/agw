@@ -40,17 +40,29 @@ func (c Codex) TargetFiles(home string) []string {
 	return []string{c.configPath(home)}
 }
 
+func (c Codex) ConfiguredProviders(home string) []string {
+	return configedit.ListTOMLSubtables(c.configPath(home), "model_providers")
+}
+
 func (c Codex) CurrentSummary(home string) string {
 	p := c.configPath(home)
 	prov, _ := configedit.GetTOMLTop(p, "model_provider")
 	model, _ := configedit.GetTOMLTop(p, "model")
+	provs := c.ConfiguredProviders(home)
+	suffix := ""
+	if len(provs) > 0 {
+		suffix = fmt.Sprintf(" (providers: %v)", provs)
+	}
 	if prov == "" && model == "" {
+		if suffix != "" {
+			return "not active" + suffix
+		}
 		return "not configured"
 	}
 	if prov == "" {
-		return fmt.Sprintf("model=%s (built-in provider)", model)
+		return fmt.Sprintf("model=%s (built-in provider)%s", model, suffix)
 	}
-	return fmt.Sprintf("provider=%s model=%s", prov, model)
+	return fmt.Sprintf("provider=%s model=%s%s", prov, model, suffix)
 }
 
 func (c Codex) Preview(home string, spec ApplySpec) []string {
@@ -87,4 +99,33 @@ func (c Codex) Apply(home string, spec ApplySpec) error {
 	}
 
 	return configedit.PatchTOML(c.configPath(home), top, "model_providers."+provID, table)
+}
+
+func (c Codex) Remove(home string, spec RemoveSpec) (bool, []string, error) {
+	if spec.ProviderID == "" {
+		return false, nil, fmt.Errorf("provider id is required to remove from Codex")
+	}
+	provID := providerOrDefault(spec.ProviderID)
+	p := c.configPath(home)
+
+	curProv, _ := configedit.GetTOMLTop(p, "model_provider")
+	var delTop []string
+	if curProv == provID {
+		// Crucial: Codex refuses to start if model_provider names a missing table.
+		delTop = []string{"model_provider", "model"}
+	}
+
+	changed, err := configedit.RemoveTOML(p, delTop, "model_providers."+provID)
+	if err != nil || !changed {
+		return false, nil, err
+	}
+
+	details := []string{
+		fmt.Sprintf("file: %s", p),
+		fmt.Sprintf("removed [model_providers.%s]", provID),
+	}
+	if len(delTop) > 0 {
+		details = append(details, "cleared top-level model_provider and model (was pointing to removed provider)")
+	}
+	return true, details, nil
 }

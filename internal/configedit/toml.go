@@ -230,3 +230,143 @@ func GetTOMLTop(path, key string) (string, bool) {
 	s, ok := v.(string)
 	return s, ok
 }
+
+// ListTOMLSubtables returns the immediate child keys of a top-level TOML map table
+// (for example, prefix "model_providers" returns ["newapi", "company"]).
+func ListTOMLSubtables(path, topTable string) []string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	b = bytes.TrimPrefix(b, utf8BOM)
+	var doc map[string]any
+	if err := toml.Unmarshal(b, &doc); err != nil {
+		return nil
+	}
+	sub, ok := doc[topTable].(map[string]any)
+	if !ok || len(sub) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(sub))
+	for k := range sub {
+		out = append(out, k)
+	}
+	// Sort for deterministic display.
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j] < out[i] {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+// RemoveTOML deletes specified top-level keys and/or one [table] block from a TOML
+// file while preserving comments and all unrelated sections.
+// Returns changed=false if the file does not exist or none of the targets were present.
+func RemoveTOML(path string, delTopKeys []string, delTableHeader string) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	raw = bytes.TrimPrefix(raw, utf8BOM)
+
+	crlf := bytes.Contains(raw, []byte("\r\n"))
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if strings.TrimSpace(text) == "" {
+		return false, nil
+	}
+
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	changed := false
+
+	// 1. Delete requested top-level keys (before the first [table] header).
+	if len(delTopKeys) > 0 {
+		firstTable := len(lines)
+		for i, l := range lines {
+			if _, ok := isTableHeaderLine(l); ok {
+				firstTable = i
+				break
+			}
+		}
+		delSet := make(map[string]bool, len(delTopKeys))
+		for _, k := range delTopKeys {
+			delSet[k] = true
+		}
+		keptTop := make([]string, 0, firstTable)
+		for _, l := range lines[:firstTable] {
+			if k, ok := tomlLineKey(l); ok && delSet[k] {
+				changed = true
+				continue
+			}
+			keptTop = append(keptTop, l)
+		}
+		lines = append(keptTop, lines[firstTable:]...)
+	}
+
+	// 2. Delete requested [table] block (and any subtables like [model_providers.id.http_headers]).
+	if delTableHeader != "" {
+		target := normalizeTOMLHeader(delTableHeader)
+		targetSubPrefix := target + "."
+		var out []string
+		skipping := false
+		for _, l := range lines {
+			if name, ok := isTableHeaderLine(l); ok {
+				if name == target || strings.HasPrefix(name, targetSubPrefix) {
+					skipping = true
+					changed = true
+					continue
+				}
+				skipping = false
+			}
+			if !skipping {
+				out = append(out, l)
+			}
+		}
+		lines = out
+	}
+
+	if !changed {
+		return false, nil
+	}
+
+	// Collapse 3+ consecutive blank lines left behind by removal.
+	cleaned := make([]string, 0, len(lines))
+	blanks := 0
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			blanks++
+			if blanks > 1 {
+				continue
+			}
+		} else {
+			blanks = 0
+		}
+		cleaned = append(cleaned, l)
+	}
+	for len(cleaned) > 0 && strings.TrimSpace(cleaned[0]) == "" {
+		cleaned = cleaned[1:]
+	}
+	for len(cleaned) > 0 && strings.TrimSpace(cleaned[len(cleaned)-1]) == "" {
+		cleaned = cleaned[:len(cleaned)-1]
+	}
+
+	var out string
+	if len(cleaned) > 0 {
+		out = strings.Join(cleaned, "\n") + "\n"
+	}
+
+	var check map[string]any
+	if err := toml.Unmarshal([]byte(out), &check); err != nil {
+		return false, fmt.Errorf("generated invalid TOML after removal for %s: %w", path, err)
+	}
+
+	if crlf {
+		out = strings.ReplaceAll(out, "\n", "\r\n")
+	}
+	return true, WriteAtomic(path, []byte(out), 0o600)
+}

@@ -29,7 +29,9 @@
   - JSON/JSONC 仅局部更新目标 key，保留你原有的权限、hooks、MCP 服务器和其他 Provider；
   - TOML 仅更新顶层目标键和对应 `[model_providers.<id>]` 区块，保留注释、`[projects.*]`、`[mcp_servers.*]`，落盘前使用 `go-toml/v2` 校验语法；
   - 所有写入均通过临时文件 + `rename` 原子替换（跟随 dotfiles 软链），含密钥配置文件默认权限 `0600`。
-- **自动备份与一键回滚**：每次写入前自动将目标文件快照到 `~/.config/agw/backups/<agent>/<timestamp>/`，随时可 `agw restore -a <agent>` 恢复（连同新创建的文件一并清理）。
+- **多网关并存与精准移除 (`agw remove` / `agw logout`)**：支持在 OpenCode / Pi / Codex 中保留其他 Provider 的前提下，仅精准删除指定网关 Provider 并自动清理关联的默认模型与 `enabledModels` 引用；操作前同样自动备份。
+- **自动备份与一键回滚 (`agw restore`)**：每次写入或移除前自动将目标文件快照到 `~/.config/agw/backups/<agent>/<timestamp>/`，随时可 `agw restore -a <agent>` 恢复整文件快照。
+- **内置一键自更新 (`agw update`)**：直接从 GitHub Releases 检查最新版、校验 SHA256 并原子替换当前二进制（支持 `--check`、`--version`、`--proxy` / `GH_PROXY`）。
 - **连通性探活 (`--check` / `agw test`)**：按目标 Agent 对应的实际协议发送最小 1-token 请求，立即确认 New API 渠道是否正常支持该模型与协议。
 
 ---
@@ -117,8 +119,22 @@ agw test -a codex  -m gpt-5.3-codex
 # 更新本地 models.dev 元数据缓存（~/.cache/agw/models.dev.json）
 agw sync-catalog
 
-# 回滚最近一次对某个 Agent 的修改
+# 精准移除某个 Agent（或所有 Agent）里的指定 Provider（不影响其他 Provider）
+agw remove -a pi -p newapi
+agw remove -a opencode -p company
+agw remove -a all -g newapi
+agw remove -a claude
+
+# 删除 agw 本地保存的网关配置（加 --purge 同时从所有 Agent 配置中清理该网关）
+agw logout newapi
+agw logout newapi --purge
+
+# 回滚最近一次对某个 Agent 的整文件快照
 agw restore -a claude
+
+# 检查或一键自更新 agw 到最新版本
+agw update --check
+agw update
 ```
 
 ### 3. 环境变量（适合容器/脚本，无需落地保存网关 Key）

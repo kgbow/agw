@@ -82,13 +82,25 @@ func (o OpenCode) TargetFiles(home string) []string {
 	return []string{o.configPath(home)}
 }
 
+func (o OpenCode) ConfiguredProviders(home string) []string {
+	return configedit.ListJSONObjectKeys(o.configPath(home), "provider")
+}
+
 func (o OpenCode) CurrentSummary(home string) string {
 	p := o.configPath(home)
 	model, _ := configedit.GetJSON(p, "model")
+	provs := o.ConfiguredProviders(home)
+	suffix := ""
+	if len(provs) > 0 {
+		suffix = fmt.Sprintf(" (providers: %v)", provs)
+	}
 	if model == "" {
+		if suffix != "" {
+			return "no default model" + suffix
+		}
 		return "not configured"
 	}
-	return fmt.Sprintf("model=%s", model)
+	return fmt.Sprintf("model=%s%s", model, suffix)
 }
 
 func openCodeNPM(proto gateway.Protocol) string {
@@ -277,4 +289,42 @@ func (o OpenCode) Apply(home string, spec ApplySpec) error {
 		{Path: "provider." + configedit.EscapeJSONKey(provID), Value: block},
 		{Path: "model", Value: provID + "/" + spec.Primary.ID},
 	}, nil)
+}
+
+func (o OpenCode) Remove(home string, spec RemoveSpec) (bool, []string, error) {
+	if spec.ProviderID == "" {
+		return false, nil, fmt.Errorf("provider id is required to remove from OpenCode")
+	}
+	provID := providerOrDefault(spec.ProviderID)
+	p := o.configPath(home)
+	provKey := "provider." + configedit.EscapeJSONKey(provID)
+
+	hasProv := configedit.HasJSON(p, provKey)
+	curModel, _ := configedit.GetJSON(p, "model")
+	curSmall, _ := configedit.GetJSON(p, "small_model")
+	prefix := provID + "/"
+
+	delKeys := []string{}
+	details := []string{fmt.Sprintf("file: %s", p)}
+
+	if hasProv {
+		delKeys = append(delKeys, provKey)
+		details = append(details, fmt.Sprintf("removed provider.%s", provID))
+	}
+	if len(curModel) > len(prefix) && curModel[:len(prefix)] == prefix {
+		delKeys = append(delKeys, "model")
+		details = append(details, fmt.Sprintf("cleared model (was %q)", curModel))
+	}
+	if len(curSmall) > len(prefix) && curSmall[:len(prefix)] == prefix {
+		delKeys = append(delKeys, "small_model")
+		details = append(details, fmt.Sprintf("cleared small_model (was %q)", curSmall))
+	}
+
+	if len(delKeys) == 0 {
+		return false, nil, nil
+	}
+	if err := configedit.PatchJSON(p, nil, delKeys); err != nil {
+		return false, nil, err
+	}
+	return true, details, nil
 }

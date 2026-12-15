@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/tidwall/gjson"
 
@@ -50,17 +51,29 @@ func (p Pi) TargetFiles(home string) []string {
 	}
 }
 
+func (p Pi) ConfiguredProviders(home string) []string {
+	return configedit.ListJSONObjectKeys(filepath.Join(p.dir(home), "models.json"), "providers")
+}
+
 func (p Pi) CurrentSummary(home string) string {
 	sp := filepath.Join(p.dir(home), "settings.json")
 	prov, _ := configedit.GetJSON(sp, "defaultProvider")
 	model, _ := configedit.GetJSON(sp, "defaultModel")
+	provs := p.ConfiguredProviders(home)
+	suffix := ""
+	if len(provs) > 0 {
+		suffix = fmt.Sprintf(" (providers: %v)", provs)
+	}
 	if prov == "" && model == "" {
+		if suffix != "" {
+			return "no default model" + suffix
+		}
 		return "not configured"
 	}
 	if prov == "" {
-		return fmt.Sprintf("model=%s", model)
+		return fmt.Sprintf("model=%s%s", model, suffix)
 	}
-	return fmt.Sprintf("model=%s/%s", prov, model)
+	return fmt.Sprintf("model=%s/%s%s", prov, model, suffix)
 }
 
 func (p Pi) Preview(home string, spec ApplySpec) []string {
@@ -232,4 +245,67 @@ func (p Pi) Apply(home string, spec ApplySpec) error {
 	}
 
 	return configedit.PatchJSON(settingsPath, kvs, nil)
+}
+
+func (p Pi) Remove(home string, spec RemoveSpec) (bool, []string, error) {
+	if spec.ProviderID == "" {
+		return false, nil, fmt.Errorf("provider id is required to remove from Pi")
+	}
+	provID := providerOrDefault(spec.ProviderID)
+	d := p.dir(home)
+	modelsPath := filepath.Join(d, "models.json")
+	settingsPath := filepath.Join(d, "settings.json")
+	provKey := "providers." + configedit.EscapeJSONKey(provID)
+
+	changed := false
+	var details []string
+
+	if configedit.HasJSON(modelsPath, provKey) {
+		if err := configedit.PatchJSON(modelsPath, nil, []string{provKey}); err != nil {
+			return false, nil, err
+		}
+		changed = true
+		details = append(details, fmt.Sprintf("removed providers.%s from %s", provID, modelsPath))
+	}
+
+	var setSettings []configedit.KV
+	var delSettings []string
+
+	if curProv, _ := configedit.GetJSON(settingsPath, "defaultProvider"); curProv == provID {
+		delSettings = append(delSettings, "defaultProvider", "defaultModel")
+		details = append(details, "cleared defaultProvider and defaultModel in settings.json")
+	}
+
+	if raw, exists, err := configedit.ReadJSONRaw(settingsPath); err == nil && exists {
+		if em := gjson.GetBytes(raw, "enabledModels"); em.Exists() && em.IsArray() {
+			var list []string
+			if json.Unmarshal([]byte(em.Raw), &list) == nil && len(list) > 0 {
+				lowerPrefix := strings.ToLower(provID) + "/"
+				kept := make([]string, 0, len(list))
+				for _, item := range list {
+					if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(item)), lowerPrefix) {
+						kept = append(kept, item)
+					}
+				}
+				if len(kept) != len(list) {
+					if len(kept) == 0 {
+						delSettings = append(delSettings, "enabledModels")
+						details = append(details, "removed empty enabledModels allowlist in settings.json")
+					} else {
+						setSettings = append(setSettings, configedit.KV{Path: "enabledModels", Value: kept})
+						details = append(details, fmt.Sprintf("pruned %s/* entries from enabledModels in settings.json", provID))
+					}
+				}
+			}
+		}
+	}
+
+	if len(setSettings) > 0 || len(delSettings) > 0 {
+		if err := configedit.PatchJSON(settingsPath, setSettings, delSettings); err != nil {
+			return false, nil, err
+		}
+		changed = true
+	}
+
+	return changed, details, nil
 }
