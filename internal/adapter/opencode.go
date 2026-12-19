@@ -15,7 +15,7 @@ import (
 )
 
 // OpenCode adapts OpenCode CLI (~/.config/opencode/opencode.json or .jsonc).
-type OpenCode struct{}
+type OpenCode struct{ override string }
 
 type jsonPair struct {
 	k string
@@ -54,7 +54,10 @@ func (OpenCode) SupportsMultiModel() bool        { return true }
 func (OpenCode) SupportsProtocolPick() bool      { return true }
 func (OpenCode) FixedProtocol() gateway.Protocol { return gateway.ProtoAuto }
 
-func (OpenCode) configDir(home string) string {
+func (a OpenCode) configDir(home string) string {
+	if a.override != "" {
+		return a.override
+	}
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(xdg, "opencode")
 	}
@@ -222,6 +225,9 @@ func (o OpenCode) Apply(home string, spec ApplySpec) error {
 		providerNPM = openCodeNPM(spec.Protocol)
 	}
 
+	if spec.AppendOnly {
+		providerNPM, _ = configedit.GetJSON(o.configPath(home), "provider."+provID+".npm")
+	}
 	modelMap := make(map[string]any, len(models))
 	for _, m := range models {
 		api := m.Protocol
@@ -285,6 +291,12 @@ func (o OpenCode) Apply(home string, spec ApplySpec) error {
 		"models": modelMap,
 	}
 
+	if spec.AppendOnly {
+		block = map[string]any{"models": modelMap}
+	}
+	if err := mergeProvider(o.configPath(home), "provider."+provID, block); err != nil {
+		return err
+	}
 	return configedit.PatchJSON(o.configPath(home), []configedit.KV{
 		{Path: "provider." + configedit.EscapeJSONKey(provID), Value: block},
 		{Path: "model", Value: provID + "/" + spec.Primary.ID},

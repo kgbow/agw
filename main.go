@@ -13,6 +13,7 @@ import (
 	"github.com/kgbow/agw/internal/catalog"
 	"github.com/kgbow/agw/internal/configedit"
 	"github.com/kgbow/agw/internal/gateway"
+	"github.com/kgbow/agw/internal/service"
 	"github.com/kgbow/agw/internal/tui"
 	"github.com/kgbow/agw/internal/updater"
 )
@@ -20,7 +21,7 @@ import (
 var version = "dev"
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) && !tui.Cancelled(err) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -54,6 +55,12 @@ func run(args []string) error {
 		return cmdModels(ctx, home, args[1:])
 	case "status", "ls":
 		return cmdStatus(home)
+	case "switch":
+		return cmdSwitch(ctx, home, args[1:])
+	case "use":
+		return cmdUse(ctx, home, args[1:])
+	case "doctor":
+		return cmdDoctor(ctx, home, args[1:])
 	case "apply":
 		return cmdApply(ctx, home, args[1:])
 	case "remove", "rm", "unwire":
@@ -76,18 +83,21 @@ func printUsage() {
 	fmt.Printf(`agw %s - Wire custom LLM gateways (New API / One API) into local coding agents
 
 Usage:
-  agw                                 Launch interactive TUI wizard
+  agw                                 Open local dashboard
   agw login [flags]                   Save or update a gateway profile
   agw logout [flags] <name>           Delete a saved gateway profile (optional --purge)
   agw gateways                        List saved gateway profiles
   agw models [flags]                  Fetch and list models from the gateway
   agw status                          Show detected agents and current configs
+  agw switch [agent] [model]          Change model on the active provider (--previous)
+  agw use NAME [-a agent|all]         Set agw default or switch targeted agents
+  agw doctor [-a agent|all]           Check configs (--online, --check, --fix)
   agw apply [flags]                   Apply gateway + model config non-interactively
   agw remove -a <agent|all> [-p <id>] Remove a specific provider/gateway from agent(s)
   agw restore -a <agent>              Restore the latest full-file backup for an agent
   agw sync-catalog                    Update local models.dev metadata cache
   agw update [flags]                  Self-update agw binary from GitHub Releases
-  agw test -a <agent> -m <model>      Send a 1-token probe to verify protocol & routing
+  agw test -a <agent> -m <model>      Send a minimal probe to verify protocol & routing
 
 Supported agents:
   claude (cc, claude-code)   ~/.claude/settings.json
@@ -101,6 +111,9 @@ Environment variables (optional fallback when no profile is saved):
 Examples:
   agw
   agw login --name newapi --url https://api.example.com --key sk-xxx
+  agw switch codex gpt-5.3-codex
+  agw use company -a all --dry-run
+  agw doctor --online
   agw apply -a claude -m claude-sonnet-4-5
   agw apply -a codex -m gpt-5.3-codex --env-key NEWAPI_API_KEY
   agw apply -a opencode -m claude-sonnet-4-5 --models all
@@ -137,15 +150,17 @@ func cmdLogin(home string, args []string) error {
 		return nil
 	}
 
-	cfg.Upsert(*name, gateway.Profile{
+	if err := cfg.Upsert(*name, gateway.Profile{
 		BaseURL:    *baseURL,
 		APIKey:     *apiKey,
 		ProviderID: *provID,
-	}, true)
+	}, true); err != nil {
+		return err
+	}
 	if err := gateway.SaveConfig(home, cfg); err != nil {
 		return err
 	}
-	savedName := gateway.SanitizeProviderID(*name)
+	savedName := gateway.ProfileName(*name)
 	fmt.Printf("Saved gateway %q (%s) -> %s\n", savedName, cfg.Gateways[savedName].BaseURL, gateway.ConfigPath(home))
 	return nil
 }
@@ -177,6 +192,7 @@ func cmdModels(ctx context.Context, home string, args []string) error {
 	gwName := fs.String("gateway", "", "saved gateway profile name")
 	baseURL := fs.String("url", "", "override gateway base URL")
 	apiKey := fs.String("key", "", "override gateway API key")
+	offline := fs.Bool("offline", false, "use cached gateway models")
 	filter := fs.String("filter", "", "case-insensitive substring filter")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -192,7 +208,7 @@ func cmdModels(ctx context.Context, home string, args []string) error {
 	}
 
 	cat := catalog.Default(home)
-	models, err := gateway.FetchModels(ctx, prof.BaseURL, prof.APIKey, cat)
+	models, err := gateway.Models(ctx, home, prof, !*offline, *offline)
 	if err != nil {
 		return err
 	}
@@ -226,7 +242,7 @@ func cmdStatus(home string) error {
 	for _, a := range adapter.All() {
 		state := "not found"
 		if a.Detect(home) {
-			state = "installed"
+			state = "detected"
 		}
 		fmt.Printf("%-12s [%-9s]  %s\n", a.Name(), state, a.CurrentSummary(home))
 		for _, f := range a.TargetFiles(home) {
@@ -250,7 +266,9 @@ func cmdApply(ctx context.Context, home string, args []string) error {
 	apiKey := fs.String("key", "", "override gateway API key")
 	provID := fs.String("provider", "", "override provider id written into agent config")
 	noBackup := fs.Bool("no-backup", false, "skip automatic config backup")
-	doCheck := fs.Bool("check", false, "send a 1-token test request after writing")
+	dry := fs.Bool("dry-run", false, "preview changes")
+	offline := fs.Bool("offline", false, "do not fetch gateway metadata")
+	doCheck := fs.Bool("check", false, "send a minimal test request before writing (may incur charges)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -273,44 +291,55 @@ func cmdApply(ctx context.Context, home string, args []string) error {
 	if err != nil {
 		return err
 	}
-	prof, _, err := cfg.Resolve(*gwName, *baseURL, *apiKey, *provID)
+	keyOverride := *apiKey
+	if *envKey != "" && target.ID() == "codex" && *doCheck {
+		key, err := service.EffectiveKey(adapter.ApplySpec{EnvKey: strings.TrimSpace(*envKey)})
+		if err != nil {
+			return err
+		}
+		keyOverride = key
+	}
+	prof, _, err := cfg.Resolve(*gwName, *baseURL, keyOverride, *provID)
 	if err != nil {
 		return err
 	}
-
 	proto, err := parseProtocol(*protoStr)
 	if err != nil {
 		return err
 	}
 
-	cat := catalog.Default(home)
-	primary := gateway.BuildModel(chosenModel, "", nil, cat)
-	var synced []gateway.Model
-
-	switch strings.ToLower(strings.TrimSpace(*modelsList)) {
-	case "":
-		synced = []gateway.Model{primary}
-	case "all":
-		fetched, err := gateway.FetchModels(ctx, prof.BaseURL, prof.APIKey, cat)
-		if err != nil {
+	if *offline && *doCheck {
+		return errors.New("--offline and --check are mutually exclusive")
+	}
+	if *modelsList != "" && !target.SupportsMultiModel() {
+		return errors.New("--models is for OpenCode and Pi")
+	}
+	all := strings.EqualFold(strings.TrimSpace(*modelsList), "all")
+	var fetched []gateway.Model
+	if all || target.SupportsMultiModel() || *doCheck {
+		fetched, err = gateway.Models(ctx, home, prof, all && !*offline, *offline)
+		if err != nil && all {
 			return err
 		}
-		synced = fetched
-		for _, m := range fetched {
-			if m.ID == chosenModel {
-				primary = m
-				break
-			}
+		if err != nil && !*offline {
+			fmt.Fprintln(os.Stderr, "Model list unavailable; using local metadata.")
 		}
-	default:
+	}
+	if !target.SupportsMultiModel() && !*doCheck {
+		// Fixed-protocol agents need no extra network request when metadata is absent.
+		fetched, _ = gateway.Models(ctx, home, prof, false, true)
+	}
+	primary := service.ResolveModel(home, fetched, chosenModel)
+	var synced []gateway.Model
+	if all {
+		synced = fetched
+	} else {
 		for _, part := range strings.Split(*modelsList, ",") {
-			id := strings.TrimSpace(part)
-			if id != "" {
-				synced = append(synced, gateway.BuildModel(id, "", nil, cat))
+			if id := strings.TrimSpace(part); id != "" {
+				synced = append(synced, service.ResolveModel(home, fetched, id))
 			}
 		}
 	}
-
 	spec := adapter.ApplySpec{
 		ProviderID: prof.ProviderID,
 		BaseURL:    prof.BaseURL,
@@ -321,38 +350,11 @@ func cmdApply(ctx context.Context, home string, args []string) error {
 		Protocol:   proto,
 	}
 
-	if !*noBackup {
-		snapDir, err := configedit.BackupFiles(target.TargetFiles(home), gateway.BackupDir(home), target.ID())
-		if err != nil {
-			return fmt.Errorf("backup failed: %w", err)
-		}
-		fmt.Printf("Backup saved: %s\n", snapDir)
-	}
-
-	if err := target.Apply(home, spec); err != nil {
+	plan := service.Plan{Home: home}
+	if err := plan.Apply(ctx, target, spec, *doCheck && !*dry); err != nil {
 		return err
 	}
-
-	fmt.Printf("Applied %s configuration:\n", target.Name())
-	for _, line := range target.Preview(home, spec) {
-		fmt.Printf("  - %s\n", line)
-	}
-
-	if *doCheck {
-		probeProto := target.FixedProtocol()
-		if probeProto == "" {
-			probeProto = spec.Protocol
-		}
-		if probeProto == "" {
-			probeProto = spec.Primary.Protocol
-		}
-		fmt.Printf("Probing %s (%s) ...\n", spec.Primary.ID, probeProto)
-		if err := gateway.ProbeEndpoint(ctx, spec.BaseURL, spec.APIKey, spec.Primary.ID, probeProto); err != nil {
-			return fmt.Errorf("probe failed: %w", err)
-		}
-		fmt.Println("Probe OK!")
-	}
-	return nil
+	return execute(&plan, *dry, !*noBackup)
 }
 
 func cmdLogout(home string, args []string) error {
@@ -380,20 +382,10 @@ func cmdLogout(home string, args []string) error {
 	if !ok {
 		return fmt.Errorf("gateway profile %q not found", targetName)
 	}
-	if err := gateway.SaveConfig(home, cfg); err != nil {
+	if err := service.DeleteGateway(home, cfg, deleted, *purge, !*noBackup); err != nil {
 		return err
 	}
 	fmt.Printf("Deleted saved gateway %q (%s)\n", key, deleted.BaseURL)
-	if cfg.Default != "" {
-		fmt.Printf("Default gateway is now %q\n", cfg.Default)
-	}
-
-	if *purge {
-		return tui.RemoveFromAgents(home, adapter.All(), adapter.RemoveSpec{
-			ProviderID: deleted.ProviderID,
-			BaseURL:    deleted.BaseURL,
-		}, !*noBackup)
-	}
 	return nil
 }
 
@@ -405,8 +397,9 @@ func cmdRemove(home string, args []string) error {
 	provLong := fs.String("provider", "", "provider id to remove")
 	gwShort := fs.String("g", "", "saved gateway profile name to remove")
 	gwLong := fs.String("gateway", "", "saved gateway profile name to remove")
+	dry := fs.Bool("dry-run", false, "preview removal")
 	noBackup := fs.Bool("no-backup", false, "skip automatic config backup before removal")
-	if err := fs.Parse(flagsFirst(args, map[string]bool{"no-backup": true})); err != nil {
+	if err := fs.Parse(flagsFirst(args, map[string]bool{"no-backup": true, "dry-run": true})); err != nil {
 		return err
 	}
 
@@ -428,36 +421,32 @@ func cmdRemove(home string, args []string) error {
 
 	provID := firstNonEmpty(*provShort, *provLong)
 	gwName := firstNonEmpty(*gwShort, *gwLong)
-	var baseURL string
+	var baseURL, matchKey string
 
-	cfg, _ := gateway.LoadConfig(home)
+	cfg, err := gateway.LoadConfig(home)
+	if err != nil {
+		return err
+	}
 	if gwName != "" {
-		if cfg != nil {
-			if g, ok := cfg.Gateways[gwName]; ok {
-				if provID == "" {
-					provID = g.ProviderID
-				}
-				baseURL = g.BaseURL
-			} else if g, ok := cfg.Gateways[gateway.SanitizeProviderID(gwName)]; ok {
-				if provID == "" {
-					provID = g.ProviderID
-				}
-				baseURL = g.BaseURL
-			}
+		g, ok := cfg.Gateways[gateway.ProfileName(gwName)]
+		if !ok {
+			return fmt.Errorf("unknown gateway %q", gwName)
 		}
-		if provID == "" {
-			provID = gateway.SanitizeProviderID(gwName)
+		if provID != "" && provID != g.ProviderID {
+			return errors.New("provider and gateway do not match")
 		}
-	} else if provID != "" && cfg != nil {
-		for _, n := range cfg.Names() {
-			g := cfg.Gateways[n]
-			if g.ProviderID == provID || n == provID {
-				baseURL = g.BaseURL
+		provID, baseURL, matchKey = g.ProviderID, g.BaseURL, g.APIKey
+	} else if provID != "" {
+		if gateway.SanitizeProviderID(provID) != provID {
+			return errors.New("use the exact provider ID shown by agw status")
+		}
+		for _, g := range cfg.Gateways {
+			if g.ProviderID == provID {
+				baseURL, matchKey = g.BaseURL, g.APIKey
 				break
 			}
 		}
 	}
-
 	needsProv := false
 	for _, a := range targets {
 		if a.ID() != "claude" {
@@ -481,10 +470,15 @@ func cmdRemove(home string, args []string) error {
 		return errors.New("missing required flag: -p / --provider (or -g / --gateway)")
 	}
 
-	return tui.RemoveFromAgents(home, targets, adapter.RemoveSpec{
+	plan, err := service.RemovalPlan(home, targets, adapter.RemoveSpec{
 		ProviderID: provID,
 		BaseURL:    baseURL,
-	}, !*noBackup)
+		APIKey:     matchKey,
+	})
+	if err != nil {
+		return err
+	}
+	return execute(plan, *dry, !*noBackup)
 }
 
 func cmdUpdate(ctx context.Context, args []string) error {
@@ -599,32 +593,48 @@ func cmdTest(ctx context.Context, home string, args []string) error {
 		return errors.New("missing required flag: -m / --model")
 	}
 
-	cfg, err := gateway.LoadConfig(home)
-	if err != nil {
-		return err
-	}
-	prof, _, err := cfg.Resolve(*gwName, *baseURL, *apiKey, "")
-	if err != nil {
-		return err
-	}
-
 	proto, err := parseProtocol(*protoStr)
 	if err != nil {
 		return err
 	}
-	if proto == "" {
-		if aName := firstNonEmpty(*agentName, *agentLong); aName != "" {
-			target, err := adapter.Find(aName)
-			if err != nil {
-				return err
-			}
-			proto = target.FixedProtocol()
+	var target adapter.Adapter
+	if name := firstNonEmpty(*agentName, *agentLong); name != "" {
+		target, err = adapter.Find(name)
+		if err != nil {
+			return err
 		}
 	}
-	if proto == "" {
-		proto = gateway.InferProtocol(chosenModel, "", nil)
+	var prof gateway.Profile
+	if target != nil && *gwName == "" && *baseURL == "" && *apiKey == "" {
+		state, err := adapter.ReadState(home, target)
+		if err != nil {
+			return err
+		}
+		if state.Defined && state.URL != "" {
+			if state.Key == "" {
+				return fmt.Errorf("missing credential for %s (env_key=%s)", target.Name(), state.EnvKey)
+			}
+			prof = gateway.Profile{BaseURL: gateway.NormalizeBaseURL(state.URL), APIKey: state.Key}
+			if chosenModel == state.Model && proto == "" {
+				proto = state.Protocol
+			}
+		}
 	}
-
+	if prof.BaseURL == "" {
+		cfg, err := gateway.LoadConfig(home)
+		if err != nil {
+			return err
+		}
+		prof, _, err = cfg.Resolve(*gwName, *baseURL, *apiKey, "")
+		if err != nil {
+			return err
+		}
+	}
+	models, _ := gateway.Models(ctx, home, prof, false, false)
+	proto, err = service.Protocol(target, service.ResolveModel(home, models, chosenModel), proto)
+	if err != nil {
+		return err
+	}
 	fmt.Printf("Probing %s on %s using %s ...\n", chosenModel, prof.BaseURL, proto)
 	if err := gateway.ProbeEndpoint(ctx, prof.BaseURL, prof.APIKey, chosenModel, proto); err != nil {
 		return err

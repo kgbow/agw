@@ -10,6 +10,7 @@ import (
 
 // ApplySpec carries the normalized gateway + model selection passed to an adapter.
 type ApplySpec struct {
+	AppendOnly bool             // retain existing provider defaults while adding a picker model
 	ProviderID string           // sanitized provider key, e.g. "newapi"
 	BaseURL    string           // normalized root URL without /v1 or trailing /
 	APIKey     string           // bearer / API key
@@ -21,6 +22,7 @@ type ApplySpec struct {
 
 // RemoveSpec identifies which gateway/provider to remove from an agent's config.
 type RemoveSpec struct {
+	APIKey     string // disambiguate Claude profiles sharing a URL
 	ProviderID string // provider key to remove (required for codex/opencode/pi)
 	BaseURL    string // optional: when set for Claude Code, only unwires if current base URL matches
 }

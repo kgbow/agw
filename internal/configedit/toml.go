@@ -17,7 +17,7 @@ type TOMLKV struct {
 	Value string
 }
 
-// PatchTOML updates top-level scalar keys and replaces (or appends) one [table]
+// PatchTOML updates top-level scalar keys and merges (or appends) one [table]
 // block while leaving all other keys, tables, and comments untouched.
 // The resulting document is validated with go-toml/v2 before being written.
 func PatchTOML(path string, top []TOMLKV, tableHeader string, tableKVs []TOMLKV) error {
@@ -192,10 +192,23 @@ func setTOMLTableLines(lines []string, header string, kvs []TOMLKV) []string {
 				break
 			}
 		}
-		// Keep a separating blank line if another table follows.
-		if end < len(lines) {
-			block = append(block, "")
+		// Preserve custom provider settings. The two auth modes are mutually exclusive.
+		kept := []string{lines[start]}
+		replace := map[string]bool{}
+		for _, kv := range kvs {
+			replace[kv.Key] = true
 		}
+		if replace["env_key"] || replace["experimental_bearer_token"] {
+			replace["env_key"] = true
+			replace["experimental_bearer_token"] = true
+		}
+		for _, line := range lines[start+1 : end] {
+			if key, ok := tomlLineKey(line); ok && replace[key] {
+				continue
+			}
+			kept = append(kept, line)
+		}
+		block = append(append(kept[:1:1], block[1:]...), kept[1:]...)
 		out := make([]string, 0, len(lines)-end+start+len(block))
 		out = append(out, lines[:start]...)
 		out = append(out, block...)

@@ -139,3 +139,42 @@ func TestBackupAndRestore(t *testing.T) {
 		t.Errorf("newly created file should have been removed on restore")
 	}
 }
+
+func TestJSONCNestedComments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.jsonc")
+	original := `// header
+{
+  "provider": {
+    "demo": {
+      // custom options
+      "options": {"timeout": 30, /* leave this */ "apiKey":"old",},
+      "models": {"model.a":{"name":"X"}},
+    },
+  },
+  // retain this setting
+  "other":true,
+}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	model := map[string]any{"name": "X"}
+	block := map[string]any{"models": map[string]any{"model.a": model, "model.b": model}, "options": map[string]any{"timeout": 30, "apiKey": "new"}, "npm": "example"}
+	if err := PatchJSON(path, []KV{{Path: "provider.demo", Value: block}, {Path: "model", Value: "demo/model.b"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(path)
+	for _, want := range []string{"// header", "// custom options", "/* leave this */", "// retain this setting", "model.b"} {
+		if !strings.Contains(string(got), want) {
+			t.Errorf("%s lost: %s", want, got)
+		}
+	}
+	if v, _ := GetJSON(path, "provider.demo.options.apiKey"); v != "new" {
+		t.Error("key not updated")
+	}
+	if err := PatchJSON(path, nil, []string{"provider.demo", "model"}); err != nil {
+		t.Fatal(err)
+	}
+	if HasJSON(path, "model") || !HasJSON(path, "other") {
+		t.Error("incorrect deletion")
+	}
+}

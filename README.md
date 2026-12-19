@@ -19,7 +19,7 @@
 
 ## 核心特性
 
-- **交互式 TUI 向导 (`agw`)**：基于 `charmbracelet/huh`，自动检测本机已安装的 Agent，实时拉取 `/v1/models`，支持模糊搜索选模型、OpenCode/Pi 多选模型与协议、写入前预览变更并确认。
+- **本地管理首页（`agw`）** 展示默认网关、各 Agent 当前使用的网关和模型。可以快速配置、切换模型或网关、诊断、管理和恢复配置。打开首页无需联网。
 - **非交互单行命令 (`agw apply`)**：支持全部参数通过 flag 或环境变量传入，方便集成到服务器初始化脚本、Dockerfile 或 Ansible。
 - **精准模型参数补全 (`models.dev`)**：
   1. 优先采信网关 `/v1/models` 自身返回的 `context_length` / `max_output_tokens` / `modalities` / `reasoning`；
@@ -32,7 +32,7 @@
 - **多网关并存与精准移除 (`agw remove` / `agw logout`)**：支持在 OpenCode / Pi / Codex 中保留其他 Provider 的前提下，仅精准删除指定网关 Provider 并自动清理关联的默认模型与 `enabledModels` 引用；操作前同样自动备份。
 - **自动备份与一键回滚 (`agw restore`)**：每次写入或移除前自动将目标文件快照到 `~/.config/agw/backups/<agent>/<timestamp>/`，随时可 `agw restore -a <agent>` 恢复整文件快照。
 - **内置一键自更新 (`agw update`)**：直接从 GitHub Releases 检查最新版、校验 SHA256 并原子替换当前二进制（支持 `--check`、`--version`、`--proxy` / `GH_PROXY`）。
-- **连通性探活 (`--check` / `agw test`)**：按目标 Agent 对应的实际协议发送最小 1-token 请求，立即确认 New API 渠道是否正常支持该模型与协议。
+- **写入前验证（`--check`）** 使用目标协议和实际认证信息发送短请求，拒绝 HTML 登录页、错误响应和缺失的环境变量。测试会消耗少量额度。
 
 ---
 
@@ -83,7 +83,34 @@ make build-linux-arm64
 ```bash
 agw
 ```
-首次启动会引导填写网关名称、Base URL 和 API Key（保存到 `~/.config/agw/config.json`，权限 `0600`），随后拉取模型、选择目标 Agent 与模型、预览修改并自动备份写入。
+选择「快速配置 Agent」，填写网关名称、Base URL 和 API Key。网关资料保存在 `~/.config/agw/config.json`（权限 `0600`），可以使用中文名称。选好 Agent 和模型后预览变更，确认才会修改 Agent 配置。按 `/` 搜索模型，按 `Esc` 退出当前流程，在首页按 `q` 退出。
+
+### 日常使用
+
+| 想做的事 | 命令 |
+| --- | --- |
+| 交互选择 Agent 和模型 | `agw switch` |
+| 给 Codex 选模型 | `agw switch codex` |
+| 直接切换当前网关的模型 | `agw switch codex gpt-5.3-codex` |
+| 切回最近一次备份中的同网关模型 | `agw switch codex --previous` |
+| 只改 agw 默认网关 | `agw use company` |
+| 让 Pi 使用另一个网关并保留当前模型 | `agw use company -a pi` |
+| 切换网关并指定新模型 | `agw use company -a pi -m deepseek-chat` |
+| 预览所有已启用自定义网关的 Agent 的变更 | `agw use company -a all --dry-run` |
+| 诊断全部本地配置 | `agw doctor` |
+| 核对网关模型列表和声明的协议 | `agw doctor --online` |
+| 对单个 Agent 发送真实模型请求 | `agw doctor -a codex --check` |
+| 收紧存放密钥的配置文件权限 | `agw doctor --fix` |
+
+**切换模型** 使用 Agent 当前配置的网关。OpenCode 和 Pi 已有的模型可以直接选用，新增模型会合并到原列表。Claude Code 中跟随旧默认模型的档位会一起更新，独立设置的档位保持原值。`--previous` 从最近一次同目录、同 Provider 和同地址的备份读取模型，整文件恢复请使用 `agw restore`。
+
+**切换网关** 指定 `-a` 时只修改目标 Agent，agw 默认网关保持原值。`-a all` 跳过未使用自定义网关的 Agent。切换前会获取目标网关的模型列表。任一目标缺少原模型或协议不匹配时，整批取消。可用 `-a <agent> -m <model>` 分别指定替代模型。Codex 使用环境变量认证时，切到新网关可加 `--env-key COMPANY_API_KEY`，需提前设置该变量。
+
+**预览和写入** `apply`、`switch`、`use`、`remove` 支持 `--dry-run`。预览可能获取并缓存模型列表，不写 Agent 配置、不生成备份、不发送模型推理请求。实际写入前先在临时副本上校验，默认自动备份，批量提交遇到写入错误时尝试回滚。指定 `--url` 切到其他地址时需同时指定对应的密钥。
+
+**联网和诊断** `agw doctor` 默认只读本地文件。发现问题返回非零退出码。`--fix` 仅处理密钥文件权限，其余问题提供处理提示。`--online` 请求模型列表，`--check` 还会发送可能计费的推理请求。探测成功代表网关接受请求，未启动 Agent 进程。`agw test -a <agent> -m <model>` 优先使用该 Agent 当前自定义网关，可用 `--gateway` 指定其他已保存网关。
+
+**缓存和离线** `agw models` 刷新列表，`agw models --offline` 读取缓存。日常切换优先复用 10 分钟内的缓存。`agw switch codex <model> --offline` 可手动指定网关未列出的模型。`apply --offline` 跳过在线发现，`--models all` 在离线时需要已有缓存。
 
 ### 2. 常用子命令
 
@@ -153,11 +180,12 @@ agw apply -a claude -m claude-opus-4-6
 ### 源码结构
 ```text
 agw/
-├── main.go                       # CLI 子命令与参数解析
+├── main.go / commands.go         # CLI 子命令与参数解析
 ├── Makefile                      # 本地构建与 Linux amd64/arm64 交叉编译
 └── internal/
     ├── catalog/                  # models.dev 目录解析、内置 gzip 快照、SameModel 归一化、在线同步
-    ├── gateway/                  # 网关配置存储、/v1/models 拉取与元数据融合、1-token 探活
+    ├── gateway/                  # 网关配置存储、模型发现与缓存、探活
+    ├── service/                  # CLI 与 TUI 共用的预览、写入、切换与诊断
     ├── configedit/               # JSON/JSONC 与 TOML 局部保真编辑、原子写入、快照备份与还原
     ├── adapter/                  # Claude Code / Codex / OpenCode / Pi 适配器
     └── tui/                      # charmbracelet/huh 交互式终端向导
@@ -166,6 +194,7 @@ agw/
 ### 本机数据目录
 - 网关配置：`~/.config/agw/config.json`（权限 `0600`）
 - 修改前备份：`~/.config/agw/backups/<agent>/<timestamp>/`
+- 网关模型缓存位于 `~/.cache/agw/gateways/`，按地址和密钥区分。
 - 目录缓存：`~/.cache/agw/models.dev.json`（可通过 `agw sync-catalog` 更新，亦兼容读取 `~/.cache/opencode/models.json`）
 
 ---

@@ -11,7 +11,7 @@ import (
 )
 
 // Claude adapts Anthropic's Claude Code CLI (~/.claude/settings.json).
-type Claude struct{}
+type Claude struct{ override string }
 
 func (Claude) ID() string                      { return "claude" }
 func (Claude) Name() string                    { return "Claude Code" }
@@ -20,7 +20,10 @@ func (Claude) SupportsMultiModel() bool        { return false }
 func (Claude) SupportsProtocolPick() bool      { return false }
 func (Claude) FixedProtocol() gateway.Protocol { return gateway.ProtoAnthropic }
 
-func (Claude) settingsPath(home string) string {
+func (a Claude) settingsPath(home string) string {
+	if a.override != "" {
+		return filepath.Join(a.override, "settings.json")
+	}
 	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
 		return filepath.Join(d, "settings.json")
 	}
@@ -89,8 +92,11 @@ func (c Claude) Apply(home string, spec ApplySpec) error {
 func (c Claude) Remove(home string, spec RemoveSpec) (bool, []string, error) {
 	p := c.settingsPath(home)
 	curBase, hasBase := configedit.GetJSON(p, "env.ANTHROPIC_BASE_URL")
-	_, hasToken := configedit.GetJSON(p, "env.ANTHROPIC_AUTH_TOKEN")
+	token, hasToken := configedit.GetJSON(p, "env.ANTHROPIC_AUTH_TOKEN")
 	if !hasBase && !hasToken {
+		return false, nil, nil
+	}
+	if (spec.ProviderID != "" && spec.BaseURL == "") || (spec.APIKey != "" && token != spec.APIKey) {
 		return false, nil, nil
 	}
 	if spec.BaseURL != "" && gateway.NormalizeBaseURL(curBase) != gateway.NormalizeBaseURL(spec.BaseURL) {

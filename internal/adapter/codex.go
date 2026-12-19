@@ -12,7 +12,7 @@ import (
 )
 
 // Codex adapts OpenAI's Codex CLI (~/.codex/config.toml).
-type Codex struct{}
+type Codex struct{ override string }
 
 func (Codex) ID() string                      { return "codex" }
 func (Codex) Name() string                    { return "Codex" }
@@ -21,7 +21,10 @@ func (Codex) SupportsMultiModel() bool        { return false }
 func (Codex) SupportsProtocolPick() bool      { return false }
 func (Codex) FixedProtocol() gateway.Protocol { return gateway.ProtoOpenAIResponses }
 
-func (Codex) configPath(home string) string {
+func (a Codex) configPath(home string) string {
+	if a.override != "" {
+		return filepath.Join(a.override, "config.toml")
+	}
 	if d := os.Getenv("CODEX_HOME"); d != "" {
 		return filepath.Join(d, "config.toml")
 	}

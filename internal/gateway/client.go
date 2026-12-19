@@ -37,6 +37,7 @@ type Model struct {
 	Name            string
 	OwnedBy         string
 	Protocol        Protocol
+	Supported       []Protocol
 	ContextWindow   int
 	MaxOutput       int
 	Reasoning       bool
@@ -106,7 +107,7 @@ func FetchModels(ctx context.Context, baseURL, apiKey string, cat *catalog.Index
 	}
 	req.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: noRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request %s: %w", endpoint, err)
@@ -118,7 +119,7 @@ func FetchModels(ctx context.Context, baseURL, apiKey string, cat *catalog.Index
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		msg := strings.TrimSpace(string(body))
+		msg := strings.ReplaceAll(strings.TrimSpace(string(body)), apiKey, "***")
 		if len(msg) > 200 {
 			msg = msg[:200] + "..."
 		}
@@ -152,10 +153,11 @@ func modelFromLiveRow(row liveModelRow, cat *catalog.Index) Model {
 	endpoints = append(endpoints, row.NativeEndpoints...)
 
 	m := Model{
-		ID:       strings.TrimSpace(row.ID),
-		Name:     strings.TrimSpace(row.Name),
-		OwnedBy:  strings.TrimSpace(row.OwnedBy),
-		Protocol: InferProtocol(row.ID, row.OwnedBy, endpoints),
+		ID:        strings.TrimSpace(row.ID),
+		Name:      strings.TrimSpace(row.Name),
+		OwnedBy:   strings.TrimSpace(row.OwnedBy),
+		Protocol:  InferProtocol(row.ID, row.OwnedBy, endpoints),
+		Supported: endpointProtocols(endpoints),
 	}
 
 	// 1. Live gateway-provided limits (when present and sane).
@@ -259,27 +261,41 @@ func EnrichWithCatalog(m Model, cat *catalog.Index) Model {
 	return m
 }
 
-// InferProtocol picks the most native wire protocol for a model.
-func InferProtocol(modelID, ownedBy string, endpointTypes []string) Protocol {
-	if len(endpointTypes) > 0 {
-		lower := make([]string, len(endpointTypes))
-		for i, t := range endpointTypes {
-			lower[i] = strings.ToLower(strings.TrimSpace(t))
+func endpointProtocols(types []string) []Protocol {
+	var out []Protocol
+	for _, t := range types {
+		var p Protocol
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "anthropic", "anthropic-messages", "/v1/messages", "/messages", "messages":
+			p = ProtoAnthropic
+		case "openai-response", "openai-responses", "responses", "/v1/responses", "/responses":
+			p = ProtoOpenAIResponses
+		case "openai", "openai-completions", "/v1/chat/completions", "/chat/completions", "chat/completions":
+			p = ProtoOpenAIChat
+		default:
+			continue
 		}
-		if (slices.Contains(lower, "anthropic") || slices.Contains(lower, "/v1/messages") || slices.Contains(lower, "/messages")) &&
-			strings.Contains(strings.ToLower(modelID), "claude") {
-			return ProtoAnthropic
-		}
-		if slices.Contains(lower, "openai-response") || slices.Contains(lower, "responses") ||
-			slices.Contains(lower, "/v1/responses") || slices.Contains(lower, "/responses") {
-			return ProtoOpenAIResponses
-		}
-		if (slices.Contains(lower, "anthropic") || slices.Contains(lower, "/v1/messages")) &&
-			!slices.Contains(lower, "openai") && !slices.Contains(lower, "/v1/chat/completions") {
-			return ProtoAnthropic
+		if !slices.Contains(out, p) {
+			out = append(out, p)
 		}
 	}
+	return out
+}
 
+// InferProtocol only uses name heuristics within the gateway's advertised protocols.
+func InferProtocol(modelID, ownedBy string, endpointTypes []string) Protocol {
+	preferred := protocolByName(modelID, ownedBy)
+	protocols := endpointProtocols(endpointTypes)
+	if len(protocols) == 0 || slices.Contains(protocols, preferred) {
+		return preferred
+	}
+	if slices.Contains(protocols, ProtoOpenAIResponses) {
+		return ProtoOpenAIResponses
+	}
+	return protocols[0]
+}
+
+func protocolByName(modelID, ownedBy string) Protocol {
 	id := strings.ToLower(modelID)
 	bare := id
 	if i := strings.LastIndex(bare, "/"); i >= 0 {
@@ -349,7 +365,7 @@ func normalizeModalities(in []string) []string {
 	return out
 }
 
-// ProbeEndpoint sends a minimal 1-token test call to verify the gateway actually
+// ProbeEndpoint sends a short test call to verify the gateway actually
 // serves the chosen model on the given wire protocol.
 func ProbeEndpoint(ctx context.Context, baseURL, apiKey, modelID string, proto Protocol) error {
 	base := NormalizeBaseURL(baseURL)
@@ -399,20 +415,36 @@ func ProbeEndpoint(ctx context.Context, baseURL, apiKey, modelID string, proto P
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: 25 * time.Second}
+	client := &http.Client{Timeout: 25 * time.Second, CheckRedirect: noRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(respBody))
+		msg := strings.ReplaceAll(strings.TrimSpace(string(respBody)), apiKey, "***")
 		if len(msg) > 240 {
 			msg = msg[:240] + "..."
 		}
 		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, msg)
 	}
+	var result struct {
+		ID      string            `json:"id"`
+		Error   any               `json:"error"`
+		Status  string            `json:"status"`
+		Choices []json.RawMessage `json:"choices"`
+		Content []json.RawMessage `json:"content"`
+		Output  []json.RawMessage `json:"output"`
+	}
+	if json.Unmarshal(respBody, &result) != nil || result.Error != nil || result.Status == "failed" || (result.ID == "" && len(result.Choices)+len(result.Content)+len(result.Output) == 0) {
+		return fmt.Errorf("POST %s: invalid model response (check API URL, credentials and protocol)", endpoint)
+	}
 	return nil
 }
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

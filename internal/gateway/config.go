@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,12 +32,34 @@ var slugBadRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 // SanitizeProviderID returns a safe identifier for TOML table names and JSON provider keys.
 func SanitizeProviderID(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
+	if nonASCII.MatchString(s) {
+		return fmt.Sprintf("gw-%x", sha256.Sum256([]byte(s)))[:15]
+	}
 	s = slugBadRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-_")
 	if s == "" {
 		return "agw"
 	}
 	return s
+}
+
+// ProfileName keeps human-readable non-ASCII names separate from protocol identifiers.
+func ProfileName(name string) string {
+	name = strings.TrimSpace(name)
+	if nonASCII.MatchString(name) {
+		return name
+	}
+	return SanitizeProviderID(name)
+}
+
+var nonASCII = regexp.MustCompile("[^[:ascii:]]")
+
+func ValidateURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("invalid gateway URL (expected http(s)://host[/path], without credentials, query or fragment)")
+	}
+	return nil
 }
 
 // ConfigDir returns ~/.config/agw (or $XDG_CONFIG_HOME/agw).
@@ -111,22 +135,34 @@ func SaveConfig(home string, cfg *Config) error {
 }
 
 // Upsert saves or updates a named gateway profile and optionally sets it as default.
-func (c *Config) Upsert(name string, p Profile, setDefault bool) {
+func (c *Config) Upsert(name string, p Profile, setDefault bool) error {
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(p.APIKey) == "" {
+		return errors.New("gateway name and key are required")
+	}
+	if err := ValidateURL(p.BaseURL); err != nil {
+		return err
+	}
 	if c.Gateways == nil {
 		c.Gateways = map[string]Profile{}
 	}
-	name = SanitizeProviderID(name)
+	name = ProfileName(name)
 	p.BaseURL = NormalizeBaseURL(p.BaseURL)
 	p.APIKey = strings.TrimSpace(p.APIKey)
 	if p.ProviderID == "" {
-		p.ProviderID = name
+		p.ProviderID = SanitizeProviderID(name)
 	} else {
 		p.ProviderID = SanitizeProviderID(p.ProviderID)
+	}
+	for n, other := range c.Gateways {
+		if n != name && p.ProviderID == other.ProviderID {
+			return fmt.Errorf("provider ID %q already belongs to %q, choose another --provider", p.ProviderID, n)
+		}
 	}
 	c.Gateways[name] = p
 	if setDefault || c.Default == "" {
 		c.Default = name
 	}
+	return nil
 }
 
 // Names returns sorted gateway profile names.
@@ -147,7 +183,7 @@ func (c *Config) Delete(name string) (Profile, string, bool) {
 	key := strings.TrimSpace(name)
 	prof, ok := c.Gateways[key]
 	if !ok {
-		key = SanitizeProviderID(name)
+		key = ProfileName(name)
 		prof, ok = c.Gateways[key]
 	}
 	if !ok {
@@ -169,6 +205,9 @@ func (c *Config) Delete(name string) (Profile, string, bool) {
 func (c *Config) Resolve(profileName, urlOverride, keyOverride, providerOverride string) (Profile, string, error) {
 	var p Profile
 	chosenName := profileName
+	if profileName != "" {
+		chosenName = ProfileName(profileName)
+	}
 
 	if chosenName != "" {
 		found, ok := c.Gateways[chosenName]
@@ -199,6 +238,9 @@ func (c *Config) Resolve(profileName, urlOverride, keyOverride, providerOverride
 	}
 
 	if urlOverride != "" {
+		if p.BaseURL != "" && NormalizeBaseURL(urlOverride) != NormalizeBaseURL(p.BaseURL) && keyOverride == "" {
+			return Profile{}, "", errors.New("gateway address changed: supply its own --key or select a saved --gateway")
+		}
 		p.BaseURL = urlOverride
 	}
 	if keyOverride != "" {
@@ -225,6 +267,9 @@ func (c *Config) Resolve(profileName, urlOverride, keyOverride, providerOverride
 	}
 	if p.APIKey == "" {
 		return Profile{}, "", errors.New("gateway API key is required (run `agw login` or pass --key)")
+	}
+	if err := ValidateURL(p.BaseURL); err != nil {
+		return Profile{}, "", err
 	}
 	return p, chosenName, nil
 }

@@ -17,7 +17,7 @@ import (
 )
 
 // Pi adapts Pi coding agent (~/.pi/agent/models.json and settings.json).
-type Pi struct{}
+type Pi struct{ override string }
 
 var piLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 
@@ -28,7 +28,10 @@ func (Pi) SupportsMultiModel() bool        { return true }
 func (Pi) SupportsProtocolPick() bool      { return true }
 func (Pi) FixedProtocol() gateway.Protocol { return gateway.ProtoAuto }
 
-func (Pi) dir(home string) string {
+func (a Pi) dir(home string) string {
+	if a.override != "" {
+		return a.override
+	}
 	if d := os.Getenv("PI_CODING_AGENT_DIR"); d != "" {
 		return d
 	}
@@ -149,6 +152,13 @@ func (p Pi) Apply(home string, spec ApplySpec) error {
 		providerBaseURL = base
 	}
 
+	if spec.AppendOnly {
+		api, _ := configedit.GetJSON(modelsPath, "providers."+provID+".api")
+		providerAPI = gateway.Protocol(api)
+		if !slices.Contains(gateway.AllProtocols(), providerAPI) {
+			return fmt.Errorf("unknown Pi provider protocol %q", api)
+		}
+	}
 	items := make([]map[string]any, 0, len(models))
 	for _, m := range models {
 		api := m.Protocol
@@ -219,15 +229,24 @@ func (p Pi) Apply(home string, spec ApplySpec) error {
 		"models":  items,
 	}
 
+	if spec.AppendOnly {
+		providerBlock = map[string]any{"models": items}
+	}
+	if err := mergeProvider(modelsPath, "providers."+provID, providerBlock); err != nil {
+		return err
+	}
 	if err := configedit.PatchJSON(modelsPath, []configedit.KV{
 		{Path: "providers." + configedit.EscapeJSONKey(provID), Value: providerBlock},
 	}, nil); err != nil {
 		return err
 	}
 
+	return piDefault(settingsPath, provID, spec.Primary.ID)
+}
+func piDefault(settingsPath, provID, model string) error {
 	kvs := []configedit.KV{
 		{Path: "defaultProvider", Value: provID},
-		{Path: "defaultModel", Value: spec.Primary.ID},
+		{Path: "defaultModel", Value: model},
 	}
 
 	// If the user maintains an enabledModels allowlist, include the picked model
@@ -236,7 +255,7 @@ func (p Pi) Apply(home string, spec ApplySpec) error {
 		if em := gjson.GetBytes(raw, "enabledModels"); em.Exists() && em.IsArray() {
 			var list []string
 			if json.Unmarshal([]byte(em.Raw), &list) == nil && len(list) > 0 {
-				ref := provID + "/" + spec.Primary.ID
+				ref := provID + "/" + model
 				if !slices.Contains(list, ref) {
 					kvs = append(kvs, configedit.KV{Path: "enabledModels", Value: append(list, ref)})
 				}
